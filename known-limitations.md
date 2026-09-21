@@ -24,7 +24,6 @@ An honest list of things that are unfinished, inconsistent, or worth knowing abo
 ## Feature gaps
 
 - **A ticket mention in a commit or PR/MR never notifies anyone.** integrations has no way to know who's assigned to or watching a ticket when it only has a GitHub/GitLab webhook payload to go on — it doesn't call issue-tracker to look that up. The event still reaches analytics and shows up on the ticket's activity feed; it just never becomes a Slack/Discord message or an in-app notification. See the [webhook flow](architecture/flows/webhook-notification-flow.md).
-- The integrations service's README describes email as a notification channel; only Slack and Discord are actually implemented.
 - Several event types reach analytics and are stored in MongoDB, but don't yet have aggregation logic into Postgres: label added/removed, team/project member-added, comment mentions, and `ticket.assigned` itself.
 - There's no dedicated "assign ticket" or "transition ticket status" endpoint — both go through the generic ticket update. This is intentional, not an oversight, but worth knowing if you're looking for it.
 - integrations never confirms with issue-tracker that a ticket key mentioned in a commit message actually exists before publishing the event — it trusts the regex match.
