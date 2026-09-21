@@ -1,0 +1,18 @@
+sequenceDiagram
+    participant Browser
+    participant IT as issue-tracker
+    participant Auth as auth
+
+    Browser->>IT: POST /api/auth/login/
+    IT->>Auth: POST /api/auth/login
+    Auth->>Auth: verify password, issue tokens
+    Auth-->>IT: access token, refresh token
+    IT-->>Browser: access token, refresh token
+
+    Note over Browser,Auth: later, once the access token expires
+
+    Browser->>IT: POST /api/auth/refresh/ (refresh token)
+    IT->>Auth: POST /api/auth/refresh
+    Auth->>Auth: check JWT signature + DB row not revoked/expired
+    Auth-->>IT: new access token
+    IT-->>Browser: new access token

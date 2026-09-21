@@ -1,0 +1,17 @@
+sequenceDiagram
+    participant Browser
+    participant IT as issue-tracker
+    participant Auth as auth
+    participant Email as email
+
+    Browser->>IT: POST /api/auth/register/
+    IT->>Auth: POST /api/auth/register
+    Auth->>Auth: create User row (unvalidated)
+    Auth->>Email: POST /api/email/validate
+    Email-->>Auth: 200 (fire-and-forget)
+    Auth-->>IT: 201, user id
+    IT->>IT: create local User row (same id)
+    alt local create fails
+        IT->>Auth: DELETE /api/auth/internal/rollback/{user_id}
+    end
+    IT-->>Browser: 201

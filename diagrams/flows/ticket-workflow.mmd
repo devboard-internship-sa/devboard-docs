@@ -1,0 +1,20 @@
+sequenceDiagram
+    participant Browser
+    participant IT as issue-tracker
+    participant Integ as integrations
+
+    Browser->>IT: POST /api/teams/
+    Browser->>IT: POST /api/teams/{id}/projects/
+    Browser->>IT: POST /api/projects/{id}/sprints/
+    Browser->>IT: POST /api/projects/{id}/tickets/
+    IT->>IT: assign sequential ticket number (row-locked)
+    Browser->>IT: PUT /api/tickets/{id}/  (status, assignee, sprint...)
+    IT->>IT: diff old vs new fields
+    alt assignee changed
+        IT->>Integ: POST /api/events  (ticket.assigned)
+    end
+    alt other fields changed
+        IT->>Integ: POST /api/events  (ticket.updated)
+    end
+    Browser->>IT: GET /api/projects/{id}/board/
+    IT-->>Browser: tickets in the active sprint, grouped by status

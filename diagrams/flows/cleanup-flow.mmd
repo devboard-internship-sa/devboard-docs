@@ -1,0 +1,17 @@
+sequenceDiagram
+    participant Browser
+    participant IT as issue-tracker
+    participant Integ as integrations
+    participant Files as files
+
+    Browser->>IT: DELETE /api/projects/{id}/
+    IT->>Integ: POST /api/internal/projects/{id}/cleanup
+    alt cleanup fails
+        Integ-->>IT: error
+        IT-->>Browser: 502 (nothing deleted)
+    else cleanup succeeds
+        Integ-->>IT: ok (channels + inbound webhooks removed)
+        IT->>IT: soft-delete project, its tickets, comments, sprints
+        IT->>Files: entity-cleanup (attachment files for those tickets/comments)
+        IT-->>Browser: 204
+    end

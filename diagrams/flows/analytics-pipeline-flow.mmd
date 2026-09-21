@@ -1,0 +1,24 @@
+sequenceDiagram
+    participant Redis as Redis Stream
+    participant Ingest as ingest_worker
+    participant Mongo as MongoDB (events)
+    participant Agg as aggregation_worker
+    participant PG as Postgres (reports)
+    participant Sched as daily_scheduler_worker
+    participant API as analytics API
+
+    Redis->>Ingest: ticket.updated
+    Ingest->>Mongo: insert raw event (deduped by stream id)
+    Ingest->>Redis: ack
+
+    loop every ~2s
+        Agg->>Mongo: fetch events after last checkpoint
+        Agg->>PG: upsert ticket_snapshot, ticket_status_history, etc.
+        Agg->>Mongo: advance checkpoint
+    end
+
+    Note over Sched,PG: once a day, 23:59 UTC
+    Sched->>PG: read current / historical ticket state
+    Sched->>PG: upsert daily_project_snapshot
+
+    API->>PG: GET /api/reports/velocity, /burndown, ...

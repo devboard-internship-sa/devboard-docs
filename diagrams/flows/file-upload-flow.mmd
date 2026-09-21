@@ -1,0 +1,26 @@
+sequenceDiagram
+    participant Browser
+    participant IT as issue-tracker
+    participant Files as files
+    participant MinIO
+
+    Note over Browser,MinIO: Step 1 - get a place to upload to
+    Browser->>IT: POST /api/attachments/upload-url/
+    IT->>Files: POST /api/files/upload-url
+    Files->>Files: create DB row, status = pending
+    Files->>MinIO: generate presigned PUT URL
+    Files-->>IT: file_id, upload_url, expires_at
+    IT-->>Browser: file_id, upload_url
+
+    Note over Browser,MinIO: Step 2 - upload the bytes directly
+    Browser->>MinIO: PUT upload_url (the file itself)
+    MinIO-->>Browser: 200
+
+    Note over Browser,MinIO: Step 3 - tell files the upload is done
+    Browser->>IT: POST /api/attachments/{file_id}/confirm/
+    IT->>Files: POST /api/files/{file_id}/confirm
+    Files->>MinIO: check the object exists, stream it
+    Files->>Files: compute checksum, detect real content type
+    Files->>Files: status = completed (or failed)
+    Files-->>IT: file metadata
+    IT-->>Browser: file metadata
