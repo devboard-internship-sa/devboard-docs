@@ -24,6 +24,7 @@ DevBoard is a small "Jira-lite" product: teams own projects, projects contain ti
 - [Register, login, refresh](architecture/flows/auth-flow.md)
 - [Team → project → ticket → sprint/board](architecture/flows/ticket-workflow.md)
 - [File upload](architecture/flows/file-upload-flow.md)
+- [Comment + mention → notification](architecture/flows/comment-mention-flow.md)
 - [Inbound Git webhook → mention → notification](architecture/flows/webhook-notification-flow.md)
 - [Event → stored → report out (analytics pipeline)](architecture/flows/analytics-pipeline-flow.md)
 - [Soft-delete and cross-service cleanup](architecture/flows/cleanup-flow.md)
