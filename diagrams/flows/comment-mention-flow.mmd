@@ -1,0 +1,35 @@
+sequenceDiagram
+    participant Browser
+    participant IT as issue-tracker
+    participant Integ as integrations
+    participant Redis as Redis Stream
+    participant IntegW as integrations_worker
+    participant NotifW as notifications_worker
+    participant Analytics as analytics
+
+    Browser->>IT: POST /api/tickets/{id}/comments/  (content: "@bob take a look")
+    IT->>IT: create Comment row
+    IT->>IT: detect mentioned user(s) in content*
+    IT->>Integ: POST /api/events  (comment.created)
+
+    opt a mention was found
+        IT->>Integ: POST /api/events  (comment.mentioned, recipient_ids: [bob])
+    end
+
+    Integ->>Redis: publish event(s)
+
+    Redis->>IntegW: comment.created / comment.mentioned
+    IntegW->>Redis: ack, no Slack/Discord message (not one of its 3 event types)
+
+    Redis->>NotifW: comment.created
+    NotifW->>Redis: ack, no recipient_ids - nothing to notify
+
+    Redis->>NotifW: comment.mentioned
+    NotifW->>NotifW: write Notification row for bob
+    NotifW->>Redis: ack
+
+    Redis->>Analytics: comment.created
+    Analytics->>Analytics: user_activity_summary.comments_added += 1
+
+    Redis->>Analytics: comment.mentioned
+    Analytics->>Analytics: lands in MongoDB, not aggregated into any report yet
