@@ -1,47 +1,72 @@
 # Data map
 
-Every service owns its own storage — nothing reads another service's database directly. Here's what lives where and why.
+Every service owns its storage. Nothing reads another service's database.
 
 ## PostgreSQL — one database per service
 
-Five of the six services use Postgres for their durable, structured data. Each is a **separate** database/instance, not shared schemas:
+Five of six services use Postgres. Separate databases, not shared schemas.
 
 | Service | What's in it |
 |---|---|
-| **issue-tracker** | `Team`, `TeamMembership`, `Project`, `ProjectMembership`, `Ticket`, `Sprint`, `Label`, `Comment`, `EntityAttachment` (attachment *metadata* only), and a local `User` mirror table (kept in sync with auth, keyed by the same id). |
-| **auth** | `User` (credentials, role, soft-delete flag), plus one table each for refresh tokens, email-validation tokens, and password-reset tokens. |
-| **files** | A single `files` table with the object's storage location, status (`pending`/`completed`/`failed`), owner, linked entity, checksum, and detected content type. |
-| **integrations** | `InboundWebhook` (per-project GitHub/GitLab secrets), `ChannelConfig` (Slack/Discord destinations), `EventAuditLog` (a log of events processed), `Notification` (in-app notifications per user). |
-| **analytics** | Computed report tables only — see below. Nothing here is a source of truth; all of it can be rebuilt from MongoDB. |
+| **issue-tracker** | `Team`, `TeamMembership`, `Project`, `ProjectMembership`, `Ticket`, `Sprint`, `Label`, `Comment`, `EntityAttachment` (pointer to a file id only), local `User` mirror (same id as auth) |
+| **auth** | `User` (credentials, role, `is_validated`, soft-delete), refresh tokens, email-validation tokens, password-reset tokens |
+| **files** | One `files` table: bucket + object key, status (`pending` / `completed` / `failed`), uploader, linked entity, declared vs detected content type, size, SHA-256 |
+| **integrations** | `InboundWebhook` (per-project Git secrets), `ChannelConfig` (Slack/Discord URL + subscribed events), `EventAuditLog`, `Notification` (in-app inbox) |
+| **analytics** | Derived report tables only — rebuildable from MongoDB (see below) |
 
-Postgres is the right fit everywhere it's used because the data is structured, relational, and needs to survive restarts as the source of truth.
+Why Postgres: structured, relational, source of truth.
+
+Things worth knowing:
+
+- **Soft delete is the default** in issue-tracker (`deleted_at`) and auth. Files and integrations hard-delete.
+- `EventAuditLog` only gets rows for the three channel events (`sprint.started`, `sprint.completed`, `ticket.assigned`). Other events aren't logged there.
+- Files can belong to a `user` (avatar), `team`, `project`, `ticket` or `comment`.
 
 ## MongoDB — analytics' landing zone
 
-Analytics is the one service with MongoDB, used specifically as an append-only **landing zone** for raw events before they're processed:
+Only analytics uses MongoDB. Two collections:
 
-- `events` — every event consumed from the Redis stream, stored as-received, deduplicated by the Redis message id.
-- `checkpoints` — a single document tracking how far the aggregation step has gotten through the `events` collection.
+- `events` — every event from the Redis stream, as received. Deduplicated by Redis message id.
+- `checkpoints` — how far the aggregation step has read.
 
-MongoDB was picked here for two reasons. The incoming events don't have one fixed shape — a `ticket.created` event looks nothing like a `github.push` event. And keeping the raw, untouched event history is what makes it possible to **replay everything and rebuild the Postgres report tables from scratch** if something goes wrong. See the [analytics pipeline flow](flows/analytics-pipeline-flow.md).
+Why MongoDB:
 
-Analytics' own Postgres tables (`ticket_snapshot`, `ticket_status_history`, `sprint_snapshot`, `user_activity_summary`, `ticket_external_activity`, `daily_project_snapshot`) are all *derived* from what's in MongoDB — they're the fast-to-query, always-current projections that the report endpoints actually read from.
+- Events have no fixed shape (`ticket.created` ≠ `github.push`).
+- Keeping the raw history lets us **replay everything and rebuild the Postgres reports**. See the [analytics pipeline flow](flows/analytics-pipeline-flow.md).
 
-## Redis — the event backbone, not a database
+Who reads it:
 
-Redis is used as a **stream** (`stream:events:core`), not as a cache or key-value store. It's the transport between integrations (the only producer) and its consumers:
+- `aggregation_worker` → builds the Postgres tables.
+- **Activity feeds** (`/api/activity/...`) read events straight from here.
 
-- integrations' own workers (dispatch Slack/Discord messages, create in-app notifications)
-- analytics' ingest worker (lands events into MongoDB)
+Analytics' Postgres tables — all derived from MongoDB:
 
-Nothing is meant to be durable in Redis long-term — the stream is capped at 500,000 entries.
+- `ticket_snapshot`, `ticket_status_history`, `sprint_snapshot`
+- `user_activity_summary`, `ticket_external_activity`, `daily_project_snapshot`
 
-The real durable copy of every event lives elsewhere: MongoDB's `events` collection for anything analytics cares about, and Postgres' `EventAuditLog` for anything integrations dispatched.
+The `/api/reports/*` endpoints read these.
+
+## Redis — event backbone + dedupe keys
+
+Two uses, both owned by integrations:
+
+- **Stream `stream:events:core`** — the event transport.
+  - Producer: integrations only.
+  - Consumer groups: `integrations-group`, `notifications-group` (integrations), `analytics-ingest-group` (analytics).
+  - Capped at 500,000 entries.
+- **Webhook dedupe keys** — `webhook_delivery:{provider}:{project}:{delivery_id}`, set with a 24 h TTL so a redelivered Git webhook is ignored.
+
+Nothing in Redis is meant to be durable. Durable copies live in MongoDB `events` (analytics) and Postgres `EventAuditLog` (integrations, channel events only).
 
 ## MinIO — file bytes
 
-MinIO (an S3-compatible object store) holds the actual file bytes for every upload. The files service never streams the bytes itself except when confirming an upload (to compute a checksum and detect the real content type) — uploads and downloads go straight from the browser to MinIO using presigned URLs. Postgres, in the files service, only holds the metadata (where the object lives, who uploaded it, what it's attached to) — see the [file upload flow](flows/file-upload-flow.md).
+- Holds every uploaded file, one bucket (`file-uploads` by default).
+- Object key is built from entity type, entity id, file id and filename.
+- Browser uploads and downloads **directly** with presigned URLs.
+- The files service only reads the bytes once, on confirm, to hash them and detect the real type.
+
+See the [file upload flow](flows/file-upload-flow.md).
 
 ## SMTP — outbound mail only
 
-The email service has no database at all. It's a stateless pass-through: it receives a request, renders a Jinja2 template, and sends it over SMTP. There's nothing to look up and nothing to persist.
+The email service has no storage. Request in → Jinja2 template → SMTP out. Nothing persisted.

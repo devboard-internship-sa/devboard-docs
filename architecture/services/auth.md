@@ -1,51 +1,69 @@
-# auth
+# Auth
 
 ## What it is
 
-The identity service. It's the only place a password is stored or checked, and the only place that issues the JWTs every other user-facing request relies on. Nothing else in the system has its own login logic.
+The identity service. The only place passwords are stored or checked, and the only issuer of JWTs.
 
-- **Stack:** FastAPI, SQLAlchemy (async), PostgreSQL, Alembic. Port 8003.
-- **Data store:** its own Postgres database — `User`, plus one table each for refresh tokens, email-validation tokens, and password-reset tokens.
-- **How it fits in:** issue-tracker is the only service that calls it directly for user-facing flows (register/login/refresh/etc.); auth in turn calls the email service to actually send validation and reset emails.
+- **Stack:** FastAPI, async SQLAlchemy, PostgreSQL, Alembic. Port 8003.
+- **Data store:** own Postgres — `User` + one table each for refresh, email-validation and password-reset tokens.
+- **How it fits in:**
+  - Called only by issue-tracker (which proxies every `/api/auth/*` route).
+  - Calls the email service for validation and reset mails.
 
 ## Responsibilities
 
-- Register, login, logout (single session or all sessions), refresh access tokens.
-- Password change and password-reset request/confirm.
-- Email validation request/confirm.
-- Superadmin user creation and account deletion (soft delete).
-- An internal-only rollback endpoint used to clean up a half-created user if a downstream step (like creating the matching row in issue-tracker) fails.
+- Register, login, refresh (with rotation), logout (one session / all sessions).
+- Password change, password reset request + confirm.
+- Email validation confirm + resend.
+- Superadmin-only user creation.
+- Soft-delete of accounts.
+- Internal rollback endpoint for the register saga (undo a user if issue-tracker fails to create its mirror row).
 
 ## Main endpoints
 
-All under `/api/auth`, all gated by the internal service key (see [auth & security](../auth-and-security.md)):
+All under `/api/auth`, all require the internal service key (see [auth & security](../auth-and-security.md)). Rows marked **JWT** also need the user's access token, forwarded by issue-tracker.
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /register` | Create a user, send an email-validation email |
-| `POST /login` | Issue access + refresh tokens |
-| `POST /refresh` | Exchange a refresh token for a new access token |
-| `POST /logout`, `POST /logout/all` | Revoke one or all refresh tokens |
-| `POST /create` | Superadmin-only: create a user directly |
-| `DELETE /delete/{user_id}` | Soft-delete a user (self or superadmin), revokes all sessions |
-| `POST /password/change`, `/password/reset`, `/password/reset-confirm` | Password flows |
-| `POST /email/validate`, `/email/resend-validation` | Email verification flows |
-| `DELETE /internal/rollback/{user_id}` | Hard-delete an orphaned user (saga cleanup) |
+| `POST /register` | Create user (unvalidated) + send validation mail |
+| `POST /login` | Issue access + refresh tokens + user info |
+| `POST /refresh` | Revoke the used refresh token, issue a new access **and** refresh token |
+| `POST /logout`, `/logout/all` | Revoke one / all refresh tokens |
+| `POST /create` — **JWT** | Superadmin creates a user (already validated) |
+| `DELETE /delete/{user_id}` — **JWT** | Soft-delete self, or anyone if superadmin |
+| `POST /password/change` — **JWT** | Change password, revoke all sessions |
+| `POST /password/reset`, `/password/reset-confirm` | Reset flow (15-min token) |
+| `POST /email/validate`, `/email/resend-validation` | Validation flow (1-day token). Validate returns the `user_id` so issue-tracker can mark its mirror row validated |
+| `DELETE /internal/rollback/{user_id}` | Register-saga cleanup |
 
-There's no `/me` or "validate this token" endpoint — other services that need to trust a token decode it themselves with the shared JWT secret rather than asking auth.
+No `/me` or "is this token valid?" endpoint — issue-tracker decodes tokens itself.
 
-## How tokens work
+## Login rules
 
-Two tokens come out of a login: a short-lived access token (15 minutes by default) and a longer-lived refresh token (7 days). Only the refresh token is tracked in the database, which is what makes it individually revocable — logout, password change, and account deletion all work by revoking refresh token rows.
+- Wrong email/password, or deleted account → **401**.
+- Correct password but inactive or not yet email-validated → **403**.
 
-Full mechanics — payload contents, algorithm, revocation — are in [auth & security](../auth-and-security.md), since issue-tracker relies on the same tokens.
+## Talking to email
+
+- Validation and reset mails go through one helper with a 5 s timeout.
+- **If the email service fails, the request fails** (400 "Failed to send verification/reset email").
+  - Password reset: the new reset token is revoked before returning the error.
+  - Resend validation: same error bubbles up.
+- The email service answers before actually sending (background task), so an **SMTP** failure is still invisible here.
 
 ## Soft delete
 
-Deleting a user doesn't remove the row — it clears the email (freeing it up for re-registration), flips `is_active` off, stamps `deleted_at`, and revokes every session. Every read path checks `deleted_at is None` before treating an account as real.
+Deleting a user keeps the row but:
+
+- clears `email` (so it can be re-registered),
+- sets `is_active = false` and `deleted_at`,
+- revokes every refresh token.
+
+All read paths check `deleted_at`.
 
 ## Notable gaps
 
-- No rate limiting on login or password-reset attempts.
-- Expired/revoked token rows are never cleaned up — they just accumulate.
-- The call to email (for validation/reset emails) fails silently if email is unreachable — the user still gets a generic "check your inbox" response either way.
+- No rate limiting on login, reset, or resend.
+- Expired/revoked token rows are never cleaned up.
+- **Register + email failure leaves a user behind.** The user and validation token are committed *before* the mail is sent, so the later rollback doesn't undo them. The caller gets a 400, but the email is now "taken" — the user has to use resend-validation.
+- Refresh rotation has no reuse detection: replaying an old refresh token is rejected, but doesn't revoke the rest of that user's sessions.

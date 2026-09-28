@@ -1,6 +1,6 @@
 # Flow: team → project → ticket → sprint/board
 
-This is the core product loop. It happens entirely inside **issue-tracker** — no other service is involved in creating or moving a ticket, except for the notification side effect at the end.
+The core product loop. Everything happens in **issue-tracker**; the only other service involved is integrations, which receives an event after each meaningful change.
 
 Diagram source: [ticket-workflow.mmd](../../diagrams/flows/ticket-workflow.mmd).
 
@@ -13,24 +13,41 @@ sequenceDiagram
     Browser->>IT: POST /api/teams/
     Browser->>IT: POST /api/teams/{id}/projects/
     Browser->>IT: POST /api/projects/{id}/sprints/
+    IT->>Integ: POST /api/events (sprint.created)
     Browser->>IT: POST /api/projects/{id}/tickets/
-    IT->>IT: assign sequential ticket number (row-locked)
-    Browser->>IT: PUT /api/tickets/{id}/  (status, assignee, sprint...)
+    IT->>IT: validate hierarchy + assignee, next number (row lock)
+    IT->>Integ: POST /api/events (ticket.created)
+    Browser->>IT: PUT /api/tickets/{id}/ (status, assignee, sprint...)
     IT->>IT: diff old vs new fields
-    alt assignee changed
-        IT->>Integ: POST /api/events  (ticket.assigned)
+    IT->>Integ: POST /api/events (ticket.updated)
+    opt assignee changed to someone else
+        IT->>Integ: POST /api/events (ticket.assigned, recipient = assignee)
     end
-    alt other fields changed
-        IT->>Integ: POST /api/events  (ticket.updated)
-    end
+    Browser->>IT: POST /api/sprints/{id}/start/
+    IT->>Integ: POST /api/events (sprint.started, recipients = project members)
     Browser->>IT: GET /api/projects/{id}/board/
-    IT-->>Browser: tickets in the active sprint, grouped by status
+    IT-->>Browser: active sprint tickets, grouped by status
+    Browser->>IT: POST /api/sprints/{id}/complete/
+    IT->>IT: unfinished tickets → backlog
+    IT->>Integ: POST /api/events (sprint.completed)
+    IT->>Integ: POST /api/events (ticket.bulk_updated, rolled-over tickets)
 ```
 
-A few things that are easy to miss:
+Easy to miss:
 
-- **A ticket only belongs to one sprint at a time**, and only one sprint per project can be `active`. Starting a sprint (`POST /api/sprints/{id}/start/`) and completing one (`.../complete/`) are dedicated actions because they have side effects — completing a sprint rolls unfinished tickets back to the backlog and pushes a bulk-update event.
-- **Assigning a ticket and moving its status are both just field changes** on the same generic update endpoint — see [issue-tracker](../services/issue-tracker.md#ticket-assignment-and-status--theres-no-dedicated-endpoint) for why there's no separate `/assign` endpoint.
-- **Deleting a ticket cascades**: its subtasks, their comments, and any attached files are cleaned up too. See the [cleanup flow](cleanup-flow.md).
-- Every meaningful change is pushed to integrations as an event over HTTP: ticket created/updated/deleted, sprint started/completed, label added, comment created, membership added.
-- What happens to that event next — Slack messages, in-app notifications, analytics reports — is entirely integrations' and analytics' concern. issue-tracker fires the event and moves on; it doesn't wait for or care about the outcome.
+- **Members are added by email**, not user id. Team first, then project (project members must be in the team). Each add sends a `*.member_added` event **and** a "you've been added" mail through the email service.
+- **Assignee must be an active project member**, checked on create and update.
+- **One active sprint per project.** Starting a second one → 400.
+- **Assign and status change are plain field updates** — no `/assign` endpoint. See [issue-tracker](../services/issue-tracker.md#assignment-and-status--no-dedicated-endpoint).
+- **Assigning yourself** doesn't fire `ticket.assigned`.
+- **Bulk update** (`PUT /api/projects/{id}/tickets/`) sends one `ticket.bulk_updated` plus one `ticket.assigned` for the batch.
+- **Deleting a ticket cascades** to subtasks, comments and files — see the [cleanup flow](cleanup-flow.md).
+
+## What happens to the events
+
+- Each push is **inline**: issue-tracker waits for integrations (202), retrying 3× on failure. After that the event is logged and dropped; the user's request still succeeds.
+- From there, integrations and analytics take over:
+  - Slack/Discord — only `sprint.started`, `sprint.completed`, `ticket.assigned`.
+  - In-app notifications — any event with recipients.
+  - Analytics — every event.
+- Next steps: [comment + mention flow](comment-mention-flow.md), [analytics pipeline](analytics-pipeline-flow.md).

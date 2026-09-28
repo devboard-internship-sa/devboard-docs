@@ -5,13 +5,17 @@ sequenceDiagram
     participant Files as files
 
     Browser->>IT: DELETE /api/projects/{id}/
-    IT->>Integ: POST /api/internal/projects/{id}/cleanup
-    alt cleanup fails
+    IT->>Integ: POST /api/internal/projects/{id}/cleanup (up to 3 tries)
+    alt cleanup still failing
         Integ-->>IT: error
         IT-->>Browser: 502 (nothing deleted)
-    else cleanup succeeds
-        Integ-->>IT: ok (channels + inbound webhooks removed)
-        IT->>IT: soft-delete project, its tickets, comments, sprints
-        IT->>Files: entity-cleanup (attachment files for those tickets/comments)
-        IT-->>Browser: 204
+    else cleanup ok
+        Integ-->>IT: 204 (channels + inbound webhooks removed)
+        IT->>IT: soft-delete project → tickets → comments, sprints (up to 3 tries)
+        alt soft-delete still failing
+            IT-->>Browser: 400 (logged as RECONCILIATION FAILURE)
+        else soft-delete ok
+            IT->>Files: POST /api/internal/files/bulk-delete (collected file ids)
+            IT-->>Browser: 204
+        end
     end

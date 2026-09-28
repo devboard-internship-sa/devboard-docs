@@ -1,29 +1,33 @@
 # Known limitations
 
-An honest list of things that are unfinished, inconsistent, or worth knowing about before relying on them. Each service page has its own version of the items relevant to it; this page is just the cross-cutting summary.
+Honest list of what's unfinished or worth knowing before relying on it. Service pages have their own short lists; this is the cross-cutting summary.
 
 ## Auth and trust
 
-- Service-to-service calls all share **one** internal secret (`X-Internal-Service-Key`). There's no per-service credential, so any service holding that value can call any other service's internal endpoints, including destructive ones (delete a user, bulk-delete files).
-- Only issue-tracker validates end-user JWTs. If any other service's internal-key-gated endpoints were ever exposed directly to the internet, there'd be nothing stopping a caller from acting as any user id it chooses to send.
-- No rate limiting anywhere in the system (login, password reset, webhook ingestion, etc.).
-- Access tokens can't be revoked before they expire — only refresh tokens are tracked and can be killed.
+- **One shared internal key** (`X-Internal-Service-Key`) for every service. Whoever holds it can call any internal endpoint — delete users, bulk-delete files, send mail.
+- **Only issue-tracker (and auth, for a few routes) checks JWTs.** If files, integrations, email or analytics were exposed directly, a caller could act as any user id.
+- **No rate limiting** anywhere (login, password reset, resend validation, webhooks).
+- **Access tokens can't be revoked** before they expire (15 min). Only refresh tokens are tracked.
+- **Refresh rotation has no reuse detection.** An old refresh token is rejected, but replaying it doesn't kill the user's other sessions.
 
 ## Reliability
 
-- The email service sends fire-and-forget: a failed SMTP send is invisible to the caller and to the end user.
-- integrations' outbound Slack/Discord delivery gives up after the first failure rather than actually retrying, despite being written to look like it retries.
-- Redis stream consumers rely on automatic reclaim of stale messages rather than a retry cap or dead-letter queue — a message that keeps failing will be retried forever by whichever worker picks it up.
+- **Events are pushed inline, with no outbox.** issue-tracker retries 3×, then logs and drops the event. When integrations or Redis is down, requests get slower and events are lost.
+- **SMTP failures are invisible.** email answers 200 before sending; a failed send only shows in its logs.
+- **Register can leave a half-created user.** If the email service is down, auth has already committed the user; register returns 400 but the email is taken. Workaround: resend validation.
+- **Stream consumers have no retry cap or dead-letter queue.** A message that keeps failing (e.g. a dead Slack webhook) is reclaimed and retried forever, and re-posts to channels that already succeeded.
+- **Delete chains can partly fail.** If the local soft-delete fails after integrations was already cleaned, it's only logged (`RECONCILIATION FAILURE`). Files that fail to delete keep their `EntityAttachment` rows for later reconciliation — nothing retries them automatically.
 
 ## Data hygiene
 
-- Files that never reach the "confirm" step stay `pending` forever — there's no job that sweeps abandoned uploads.
-- Duplicate file content (same checksum) is detected but not deduplicated.
-- Expired/revoked auth tokens (refresh, password-reset, email-validation) are never purged from the database.
+- Uploads that never reach confirm stay `pending` forever.
+- Duplicate file content (same checksum) is detected, not deduplicated.
+- Expired/revoked auth tokens (refresh, reset, validation) are never purged.
 
 ## Feature gaps
 
-- **A ticket mention in a commit or PR/MR never notifies anyone.** integrations has no way to know who's assigned to or watching a ticket when it only has a GitHub/GitLab webhook payload to go on — it doesn't call issue-tracker to look that up. The event still reaches analytics and shows up on the ticket's activity feed; it just never becomes a Slack/Discord message or an in-app notification. See the [webhook flow](architecture/flows/webhook-notification-flow.md).
-- Several event types reach analytics and are stored in MongoDB, but don't yet have aggregation logic into Postgres: label added/removed, team/project member-added, comment mentions, and `ticket.assigned` itself.
-- There's no dedicated "assign ticket" or "transition ticket status" endpoint — both go through the generic ticket update. This is intentional, not an oversight, but worth knowing if you're looking for it.
-- integrations never confirms with issue-tracker that a ticket key mentioned in a commit message actually exists before publishing the event — it trusts the regex match.
+- **A ticket mention in a commit/PR/MR never notifies anyone.** Git payloads carry no DevBoard user, and integrations doesn't ask issue-tracker who's assigned. It only shows on the ticket's activity feed. See the [webhook flow](architecture/flows/webhook-notification-flow.md).
+- **Ticket keys from Git aren't validated** by integrations — whatever matches the regex is published. analytics drops unknown keys.
+- **Not aggregated by analytics** (MongoDB only): label added/removed, team/project member added, `comment.mentioned`, `ticket.assigned`.
+- **Only three events reach Slack/Discord** (`sprint.started`, `sprint.completed`, `ticket.assigned`), and only those three get audit-log rows.
+- **No dedicated assign or status endpoint** — both are generic ticket updates. Intentional.

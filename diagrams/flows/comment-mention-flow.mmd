@@ -9,7 +9,7 @@ sequenceDiagram
 
     Browser->>IT: POST /api/tickets/{id}/comments/  (content: "@bob take a look")
     IT->>IT: create Comment row
-    IT->>IT: detect mentioned user(s) in content*
+    IT->>IT: extract @usernames → keep project members, drop the author
     IT->>Integ: POST /api/events  (comment.created)
 
     opt a mention was found
@@ -19,7 +19,7 @@ sequenceDiagram
     Integ->>Redis: publish event(s)
 
     Redis->>IntegW: comment.created / comment.mentioned
-    IntegW->>Redis: ack, no Slack/Discord message (not one of its 3 event types)
+    IntegW->>Redis: ack, no Slack/Discord message (not a channel event)
 
     Redis->>NotifW: comment.created
     NotifW->>Redis: ack, no recipient_ids - nothing to notify

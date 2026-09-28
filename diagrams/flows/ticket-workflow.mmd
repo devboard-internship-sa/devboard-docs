@@ -6,15 +6,21 @@ sequenceDiagram
     Browser->>IT: POST /api/teams/
     Browser->>IT: POST /api/teams/{id}/projects/
     Browser->>IT: POST /api/projects/{id}/sprints/
+    IT->>Integ: POST /api/events (sprint.created)
     Browser->>IT: POST /api/projects/{id}/tickets/
-    IT->>IT: assign sequential ticket number (row-locked)
-    Browser->>IT: PUT /api/tickets/{id}/  (status, assignee, sprint...)
+    IT->>IT: validate hierarchy + assignee, next number (row lock)
+    IT->>Integ: POST /api/events (ticket.created)
+    Browser->>IT: PUT /api/tickets/{id}/ (status, assignee, sprint...)
     IT->>IT: diff old vs new fields
-    alt assignee changed
-        IT->>Integ: POST /api/events  (ticket.assigned)
+    IT->>Integ: POST /api/events (ticket.updated)
+    opt assignee changed to someone else
+        IT->>Integ: POST /api/events (ticket.assigned, recipient = assignee)
     end
-    alt other fields changed
-        IT->>Integ: POST /api/events  (ticket.updated)
-    end
+    Browser->>IT: POST /api/sprints/{id}/start/
+    IT->>Integ: POST /api/events (sprint.started, recipients = project members)
     Browser->>IT: GET /api/projects/{id}/board/
-    IT-->>Browser: tickets in the active sprint, grouped by status
+    IT-->>Browser: active sprint tickets, grouped by status
+    Browser->>IT: POST /api/sprints/{id}/complete/
+    IT->>IT: unfinished tickets → backlog
+    IT->>Integ: POST /api/events (sprint.completed)
+    IT->>Integ: POST /api/events (ticket.bulk_updated, rolled-over tickets)

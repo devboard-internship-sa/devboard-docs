@@ -1,28 +1,36 @@
 # DevBoard — Architecture Docs
 
-DevBoard is a small "Jira-lite" product: teams own projects, projects contain tickets organized into sprints, tickets have comments/labels/attachments, and there's a notification/activity layer on top plus basic reporting. It's built as six independent backend service. This repo documents the system as it exists in the code today: what each service does, how they talk to each other, where data lives, and how the main user journeys flow through the system end to end.
+DevBoard is a small "Jira-lite":
+
+- teams own projects,
+- projects hold tickets, sprints and labels,
+- tickets have comments, mentions and attachments,
+- on top: in-app notifications, Slack/Discord messages, Git webhooks and reports.
+
+It's built as **six independent backend services**. This repo documents them as they exist in code today — what each does, how they talk, where data lives, and how the main journeys flow end to end.
 
 ## Start here
 
-- [Architecture overview](architecture/overview.md) — the services, their data stores, and how the pieces connect.
-- [Auth & security](architecture/auth-and-security.md) — how a logged-in user's identity flows through the system, and how services trust each other.
-- [Data map](architecture/data.md) — what lives in Postgres, MongoDB, Redis, and MinIO, and why.
+- [Architecture overview](architecture/overview.md) — services, data stores, how they connect, what breaks when one is down.
+- [Auth & security](architecture/auth-and-security.md) — user JWTs, service-to-service key, where permissions are checked.
+- [Data map](architecture/data.md) — what lives in Postgres, MongoDB, Redis and MinIO, and why.
 
 ## Services
 
 | Service | What it owns | Stack |
 |---|---|---|
-| [issue-tracker](architecture/services/issue-tracker.md) | Teams, projects, tickets, sprints, labels, comments, attachment records | Django + DRF, PostgreSQL |
-| [auth](architecture/services/auth.md) | User accounts, login sessions, password/email tokens | FastAPI, PostgreSQL |
-| [files](architecture/services/files.md) | File/attachment storage | FastAPI, PostgreSQL, MinIO |
-| [integrations](architecture/services/integrations.md) | GitHub/GitLab webhooks, Slack/Discord notifications, in-app notifications | Flask, PostgreSQL, Redis Streams |
-| [email](architecture/services/email.md) | Transactional emails (password reset, email validation, member-added) | FastAPI, SMTP (no database) |
-| [analytics](architecture/services/analytics.md) | Activity feeds and computed reports (velocity, burndown, snapshots) | FastAPI, MongoDB, PostgreSQL, Redis Streams |
+| [issue-tracker](architecture/services/issue-tracker.md) | Teams, projects, tickets, sprints, labels, comments, attachment links. **Front door**: proxies everything else | Django + DRF, PostgreSQL |
+| [auth](architecture/services/auth.md) | Accounts, passwords, JWTs, reset/validation tokens | FastAPI, PostgreSQL |
+| [files](architecture/services/files.md) | Attachment metadata, presigned upload/download | FastAPI, PostgreSQL, MinIO |
+| [integrations](architecture/services/integrations.md) | Git webhooks, Slack/Discord, in-app notifications, the event stream | Flask, PostgreSQL, Redis Streams |
+| [email](architecture/services/email.md) | Validation, password-reset and member-added mails | FastAPI, SMTP (no database) |
+| [analytics](architecture/services/analytics.md) | Reports (velocity, burndown, activity, summary) and activity feeds | FastAPI, MongoDB, PostgreSQL, Redis Streams |
 
 ## End-to-end flows
 
-- [Register, login, refresh](architecture/flows/auth-flow.md)
+- [Register, validate, login, refresh](architecture/flows/auth-flow.md)
 - [Team → project → ticket → sprint/board](architecture/flows/ticket-workflow.md)
+- [Member added → email + notification](architecture/flows/member-added-flow.md)
 - [File upload](architecture/flows/file-upload-flow.md)
 - [Comment + mention → notification](architecture/flows/comment-mention-flow.md)
 - [Inbound Git webhook → mention → notification](architecture/flows/webhook-notification-flow.md)
@@ -31,8 +39,9 @@ DevBoard is a small "Jira-lite" product: teams own projects, projects contain ti
 
 ## Diagrams
 
-Every diagram in this repo is Mermaid, embedded directly in its page. The editable source for each one also lives under [diagrams/](diagrams/), mirroring the architecture and flow pages one-to-one.
+- All diagrams are Mermaid, embedded in their page.
+- Editable sources live in [diagrams/](diagrams/), one file per diagram.
 
 ## Known gaps
 
-See [known-limitations.md](known-limitations.md) for the honest list of things that are unfinished, inconsistent, or worth knowing about before you rely on them.
+[known-limitations.md](known-limitations.md) — what's unfinished, inconsistent, or worth knowing before you rely on it.

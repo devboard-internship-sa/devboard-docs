@@ -5,13 +5,31 @@ sequenceDiagram
     participant Email as email
 
     Browser->>IT: POST /api/auth/register/
+    IT->>IT: email / username not taken locally?
     IT->>Auth: POST /api/auth/register
-    Auth->>Auth: create User row (unvalidated)
+    Auth->>Auth: create User (unvalidated) + validation token
     Auth->>Email: POST /api/email/validate
-    Email-->>Auth: 200 (fire-and-forget)
-    Auth-->>IT: 201, user id
-    IT->>IT: create local User row (same id)
-    alt local create fails
-        IT->>Auth: DELETE /api/auth/internal/rollback/{user_id}
+    alt email service unreachable
+        Email--xAuth: error
+        Auth-->>IT: 400 "Failed to send verification email"
+        IT-->>Browser: 400
+    else email accepted
+        Email-->>Auth: 200 (SMTP send runs in background)
+        Auth-->>IT: 201, user_id
+        IT->>IT: create local User row (same id)
+        alt local create fails
+            IT->>Auth: DELETE /api/auth/internal/rollback/{user_id}
+            IT-->>Browser: error
+        else ok
+            IT-->>Browser: 201
+        end
     end
-    IT-->>Browser: 201
+
+    Note over Browser,Email: user clicks the link in the mail
+
+    Browser->>IT: POST /api/auth/email/validate/ (token)
+    IT->>Auth: POST /api/auth/email/validate
+    Auth->>Auth: mark user validated, consume token
+    Auth-->>IT: 200, user_id
+    IT->>IT: mark local User validated
+    IT-->>Browser: 200

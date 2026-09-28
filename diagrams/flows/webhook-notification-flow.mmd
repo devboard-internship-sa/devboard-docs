@@ -1,26 +1,31 @@
 sequenceDiagram
     participant Git as GitHub/GitLab
     participant Integ as integrations
-    participant Redis as Redis Stream
+    participant Redis as Redis
     participant IntegW as integrations_worker
     participant NotifW as notifications_worker
     participant Analytics as analytics
 
-    Git->>Integ: POST /api/webhooks/github (signed)
-    Integ->>Integ: verify signature, dedupe by delivery id
-    Integ->>Integ: scan commits/PR text for ticket keys (e.g. DEV-42)
-
-    alt at least one ticket key found
-        Integ->>Redis: publish github.push / github.pull_request event
+    Git->>Integ: POST /api/webhooks/github/?project_id=... (signed)
+    Integ->>Integ: active webhook for project? verify signature / token
+    Integ->>Redis: SET webhook_delivery:...:{delivery_id} NX EX 24h
+    alt key already existed
+        Integ-->>Git: 200 duplicate ignored
+    else new delivery
+        Integ->>Integ: scan commits / PR text for ticket keys (e.g. DEV-42)
+        alt no ticket key found
+            Integ-->>Git: 204, nothing published
+        else ticket key(s) found
+            Integ->>Redis: XADD github.push / github.pull_request
+            Integ-->>Git: 202
+        end
     end
 
     Redis->>IntegW: github.push
-    IntegW->>IntegW: not sprint.started/completed/ticket.assigned
-    IntegW->>Redis: ack, no Slack/Discord message sent
+    IntegW->>Redis: ack, marked ignored (not a channel event)
 
     Redis->>NotifW: github.push
-    NotifW->>NotifW: event has no recipient_ids
-    NotifW->>Redis: ack, no Notification row written
+    NotifW->>Redis: ack, no recipient_ids → no Notification
 
     Redis->>Analytics: github.push
-    Analytics->>Analytics: link commit to ticket_external_activity
+    Analytics->>Analytics: MongoDB event → ticket_external_activity row

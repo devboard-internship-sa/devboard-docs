@@ -27,16 +27,16 @@ flowchart TB
     %% INTEGRATIONS
     %% =========================
     subgraph integrations["Integrations"]
-        INTEG["Integrations & Webhooks<br/>Flask :8002"]
+        INTEG["Integrations & Webhooks<br/>Flask :8002<br/>+ integrations_worker<br/>+ notifications_worker"]
         PG_INTEG[("PostgreSQL<br/>integrations")]
-        REDIS[("Redis Streams<br/>events:core")]
+        REDIS[("Redis<br/>stream:events:core<br/>+ webhook dedupe keys")]
     end
 
     %% =========================
     %% ANALYTICS
     %% =========================
     subgraph analytics["Analytics"]
-        ANALYTICS["Analytics & Activity<br/>FastAPI :8005"]
+        ANALYTICS["Analytics & Activity<br/>FastAPI :8005<br/>+ ingest / aggregation / daily workers"]
         MONGO[("MongoDB<br/>landing zone")]
         PG_AN[("PostgreSQL<br/>analytics reports")]
     end
@@ -44,48 +44,40 @@ flowchart TB
     %% =========================
     %% CLIENT REQUESTS
     %% =========================
-    FE -->|"HTTPS / JWT"| IT
-    FE -.->|"HTTPS / Direct Query"| ANALYTICS
+    FE -->|"HTTPS + JWT"| IT
+    FE -->|"presigned PUT / GET"| MINIO
 
     %% =========================
-    %% CORE SERVICE CALLS
+    %% SERVICE-TO-SERVICE (HTTP + X-Internal-Service-Key)
     %% =========================
-    IT -->|"Service Key"| AUTH
-    IT -->|"Service Key"| EMAIL
-    IT -->|"Service Key"| FILES
-    IT -->|"Service Key"| INTEG
-    AUTH -->|"Service Key"| EMAIL
+    IT -->|"HTTP · service key"| AUTH
+    IT -->|"HTTP · service key"| FILES
+    IT -->|"HTTP · service key<br/>events, config, notifications"| INTEG
+    IT -->|"HTTP · service key<br/>reports proxy"| ANALYTICS
+    IT -->|"HTTP · service key<br/>member-added mail"| EMAIL
+    AUTH -->|"HTTP · service key<br/>validation / reset mail"| EMAIL
 
     %% =========================
-    %% CORE DATABASES
+    %% STORAGE
     %% =========================
     IT --- PG_IT
     AUTH --- PG_AUTH
     FILES --- PG_FILES
     FILES -->|"S3 API"| MINIO
+    INTEG --- PG_INTEG
+    ANALYTICS --- PG_AN
+    ANALYTICS --- MONGO
 
     %% =========================
     %% EVENTS
     %% =========================
-    IT -->|"Publish"| REDIS
-    INTEG -->|"Publish"| REDIS
-    REDIS -->|"Consume"| INTEG
-    REDIS -->|"Consume"| ANALYTICS
+    INTEG -->|"XADD"| REDIS
+    REDIS -->|"XREADGROUP"| INTEG
+    REDIS -->|"XREADGROUP"| ANALYTICS
 
     %% =========================
-    %% INTEGRATIONS
+    %% EXTERNAL
     %% =========================
-    INTEG --- PG_INTEG
-    GH -->|"Inbound Webhook"| INTEG
-    INTEG -->|"HTTPS Webhook"| CHAT
-
-    %% =========================
-    %% EMAIL
-    %% =========================
+    GH -->|"HTTPS webhook<br/>signed"| INTEG
+    INTEG -->|"HTTPS webhook"| CHAT
     EMAIL -->|"SMTP"| SMTP
-
-    %% =========================
-    %% ANALYTICS STORAGE
-    %% =========================
-    ANALYTICS --- PG_AN
-    ANALYTICS --- MONGO

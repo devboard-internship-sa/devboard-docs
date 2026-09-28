@@ -1,6 +1,6 @@
 # Flow: file upload
 
-Uploading a file is a **3-step process**. It's deliberately split so the file bytes never have to pass through issue-tracker or the files service — only the browser and MinIO ever see the actual content.
+A **3-step process**, split so the bytes never pass through issue-tracker or files — only the browser and MinIO see them.
 
 Diagram source: [file-upload-flow.mmd](../../diagrams/flows/file-upload-flow.mmd).
 
@@ -12,43 +12,56 @@ sequenceDiagram
     participant MinIO
 
     Note over Browser,MinIO: Step 1 — get a place to upload to
-    Browser->>IT: POST /api/attachments/upload-url/
-    IT->>Files: POST /api/files/upload-url
-    Files->>Files: create DB row, status = pending
-    Files->>MinIO: generate presigned PUT URL
+    Browser->>IT: POST /api/attachments/upload-url/ (entity, filename, type, size)
+    IT->>IT: can this user upload to this entity?
+    IT->>Files: POST /api/files/upload-url (+ uploader_id)
+    Files->>Files: size ≤ 5 MB? create row, status = pending
+    Files->>MinIO: sign presigned PUT URL (15 min)
     Files-->>IT: file_id, upload_url, expires_at
-    IT-->>Browser: file_id, upload_url
+    IT-->>Browser: file_id, upload_url, expires_at
 
     Note over Browser,MinIO: Step 2 — upload the bytes directly
     Browser->>MinIO: PUT upload_url (the file itself)
     MinIO-->>Browser: 200
 
-    Note over Browser,MinIO: Step 3 — tell files the upload is done
+    Note over Browser,MinIO: Step 3 — confirm
     Browser->>IT: POST /api/attachments/{file_id}/confirm/
-    IT->>Files: POST /api/files/{file_id}/confirm
-    Files->>MinIO: check the object exists, stream it
-    Files->>Files: compute checksum, detect real content type
-    Files->>Files: status = completed (or failed)
-    Files-->>IT: file metadata
-    IT-->>Browser: file metadata
+    IT->>Files: GET /api/files/{file_id}
+    IT->>IT: caller == uploader? still has access to entity?
+    alt not allowed
+        IT->>Files: DELETE /api/files/{file_id}
+        IT-->>Browser: 403 / 404
+    else allowed
+        IT->>Files: POST /api/files/{file_id}/confirm
+        Files->>MinIO: stat + stream object
+        Files->>Files: size, SHA-256, detect real type
+        Files->>Files: status = completed (or failed + object deleted)
+        Files-->>IT: file metadata
+        IT->>IT: create EntityAttachment (replace old avatar if entity = user)
+        IT-->>Browser: file metadata
+    end
 ```
 
-**Step 1 — request an upload URL.** issue-tracker asks the files service for a presigned URL, telling it which entity the file will belong to (a ticket, a comment, a project...) and who's uploading.
+**Step 1 — request an upload URL**
 
-Files creates a `pending` row and returns a `file_id` plus a presigned URL. That URL is only valid for a limited time — 15 minutes by default.
+- issue-tracker checks the user may attach to that entity (user avatar, team, project, ticket, comment).
+- files rejects declared sizes over 5 MB, creates a `pending` row, returns a presigned PUT URL valid **15 min**.
 
-**Step 2 — upload straight to MinIO.** The browser sends the file directly to that presigned URL with a plain `PUT`.
+**Step 2 — upload straight to MinIO**
 
-Neither issue-tracker nor the files service is involved in this step at all. The bytes go straight from the browser to object storage.
+- Plain `PUT` from the browser. No DevBoard service involved.
 
-**Step 3 — confirm.** The browser tells issue-tracker (which tells files) that the upload finished.
+**Step 3 — confirm**
 
-Only at this point does the files service actually look at the file. It checks the object is really there, streams it to compute a SHA-256 checksum, and detects the real content type — rather than trusting what the browser claimed when requesting the URL.
+- issue-tracker first reads the file's metadata and checks:
+  - the caller **is the uploader**,
+  - the caller **still has access** to the entity.
+  - Either fails → the file is deleted, the user gets 403/404.
+- files then inspects the real object: exists, real size ≤ 5 MB, SHA-256, real content type must match the declared one (Office files handled specially — see [files](../services/files.md)).
+  - Pass → `completed`, visible in listings.
+  - Fail → object deleted, row `failed` (409 / 413 / 422).
+- issue-tracker creates the `EntityAttachment` link. For avatars, the previous avatar file is deleted.
 
-If everything checks out, the row flips to `completed`. That's the point where the file becomes visible in `GET` listings.
+**Downloads** are the reverse: issue-tracker checks read access, files returns a presigned GET URL (307 redirect), the browser fetches from MinIO. `inline=true` only works for images, PDF and plain text.
 
-If the upload was too large or the detected content type doesn't match what was declared, the object is deleted from MinIO and the row is marked `failed` instead.
-
-Downloading works the same way in reverse. issue-tracker asks files for a presigned GET URL, and the browser fetches the file straight from MinIO.
-
-If a client requests an upload URL in step 1 and never gets to step 3, that row is left `pending` forever. There's currently no cleanup job for abandoned uploads.
+**Abandoned uploads** (step 1 without step 3) stay `pending` forever — no sweeper yet.

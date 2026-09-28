@@ -1,21 +1,26 @@
 # Architecture overview
 
-DevBoard is split into six independent backend services. Each one owns its own data and is reachable over HTTP. There's no shared database and no API gateway in front of them.
+DevBoard is six independent backend services.
 
-The **issue-tracker** service is the one the frontend talks to directly for almost everything. It fans out to the others on the backend.
+- Each service owns its own data and is reachable over HTTP.
+- No shared database, no API gateway.
+- **issue-tracker is the single front door.** The browser talks to it for everything, and it fans out to the other services on the backend.
+- The only thing the browser talks to directly besides issue-tracker is **MinIO**, for file bytes (through presigned URLs).
 
 ## The services, at a glance
 
-- **issue-tracker** (Django) is the core domain service: teams, projects, tickets, sprints, labels, comments. It's also the front door — the browser calls it for auth, file uploads, and notification settings too, and it proxies those calls to the right service.
-- **auth** (FastAPI) owns user accounts and issues the JWTs everyone else trusts.
-- **files** (FastAPI) owns file/attachment storage, backed by MinIO (an S3-compatible object store).
-- **integrations** (Flask) receives GitHub/GitLab webhooks and sends outbound notifications to Slack, Discord, and the in-app notification inbox. It's also the only service that writes to the shared Redis event stream. It runs as three separate processes: the API, and two background workers (`integrations_worker`, `notifications_worker`).
-- **email** (FastAPI) sends transactional emails. It has no database — it's a thin, stateless mailer.
-- **analytics** (FastAPI) reads the same Redis event stream and turns it into activity feeds and computed reports. It runs as four separate processes: the API and three background workers (`ingest_worker`, `aggregation_worker`, `daily_scheduler_worker`).
+| Service | Job | Processes |
+|---|---|---|
+| **issue-tracker** (Django) | Core domain (teams, projects, tickets, sprints, labels, comments) + proxy for auth, files, integrations, analytics | API |
+| **auth** (FastAPI) | User accounts, passwords, JWTs | API |
+| **files** (FastAPI) | Attachment metadata + presigned MinIO URLs | API |
+| **integrations** (Flask) | Git webhooks in, Slack/Discord out, in-app notifications, **only writer to the Redis stream** | API + `integrations_worker` + `notifications_worker` |
+| **email** (FastAPI) | Renders and sends transactional email. No database | API |
+| **analytics** (FastAPI) | Reads the event stream, builds reports and activity feeds | API + `ingest_worker` + `aggregation_worker` + `daily_scheduler_worker` |
 
 ## Diagram
 
-The source for this diagram is at [diagrams/architecture.mmd](../diagrams/architecture.mmd).
+Source: [diagrams/architecture.mmd](../diagrams/architecture.mmd).
 
 ```mermaid
 flowchart TB
@@ -47,16 +52,16 @@ flowchart TB
     %% INTEGRATIONS
     %% =========================
     subgraph integrations["Integrations"]
-        INTEG["Integrations & Webhooks<br/>Flask :8002"]
+        INTEG["Integrations & Webhooks<br/>Flask :8002<br/>+ integrations_worker<br/>+ notifications_worker"]
         PG_INTEG[("PostgreSQL<br/>integrations")]
-        REDIS[("Redis Streams<br/>events:core")]
+        REDIS[("Redis<br/>stream:events:core<br/>+ webhook dedupe keys")]
     end
 
     %% =========================
     %% ANALYTICS
     %% =========================
     subgraph analytics["Analytics"]
-        ANALYTICS["Analytics & Activity<br/>FastAPI :8005"]
+        ANALYTICS["Analytics & Activity<br/>FastAPI :8005<br/>+ ingest / aggregation / daily workers"]
         MONGO[("MongoDB<br/>landing zone")]
         PG_AN[("PostgreSQL<br/>analytics reports")]
     end
@@ -64,67 +69,71 @@ flowchart TB
     %% =========================
     %% CLIENT REQUESTS
     %% =========================
-    FE -->|"HTTPS / JWT"| IT
-    FE -.->|"HTTPS / Direct Query"| ANALYTICS
+    FE -->|"HTTPS + JWT"| IT
+    FE -->|"presigned PUT / GET"| MINIO
 
     %% =========================
-    %% CORE SERVICE CALLS
+    %% SERVICE-TO-SERVICE (HTTP + X-Internal-Service-Key)
     %% =========================
-    IT -->|"Service Key"| AUTH
-    IT -->|"Service Key"| EMAIL
-    IT -->|"Service Key"| FILES
-    IT -->|"Service Key"| INTEG
-    AUTH -->|"Service Key"| EMAIL
+    IT -->|"HTTP · service key"| AUTH
+    IT -->|"HTTP · service key"| FILES
+    IT -->|"HTTP · service key<br/>events, config, notifications"| INTEG
+    IT -->|"HTTP · service key<br/>reports proxy"| ANALYTICS
+    IT -->|"HTTP · service key<br/>member-added mail"| EMAIL
+    AUTH -->|"HTTP · service key<br/>validation / reset mail"| EMAIL
 
     %% =========================
-    %% CORE DATABASES
+    %% STORAGE
     %% =========================
     IT --- PG_IT
     AUTH --- PG_AUTH
     FILES --- PG_FILES
     FILES -->|"S3 API"| MINIO
+    INTEG --- PG_INTEG
+    ANALYTICS --- PG_AN
+    ANALYTICS --- MONGO
 
     %% =========================
     %% EVENTS
     %% =========================
-    IT -->|"Publish"| REDIS
-    INTEG -->|"Publish"| REDIS
-    REDIS -->|"Consume"| INTEG
-    REDIS -->|"Consume"| ANALYTICS
+    INTEG -->|"XADD"| REDIS
+    REDIS -->|"XREADGROUP"| INTEG
+    REDIS -->|"XREADGROUP"| ANALYTICS
 
     %% =========================
-    %% INTEGRATIONS
+    %% EXTERNAL
     %% =========================
-    INTEG --- PG_INTEG
-    GH -->|"Inbound Webhook"| INTEG
-    INTEG -->|"HTTPS Webhook"| CHAT
-
-    %% =========================
-    %% EMAIL
-    %% =========================
+    GH -->|"HTTPS webhook<br/>signed"| INTEG
+    INTEG -->|"HTTPS webhook"| CHAT
     EMAIL -->|"SMTP"| SMTP
-
-    %% =========================
-    %% ANALYTICS STORAGE
-    %% =========================
-    ANALYTICS --- PG_AN
-    ANALYTICS --- MONGO
 ```
 
-A few things worth noting from the diagram:
+## How to read it
 
-- Each service has its **own** Postgres database. Nothing queries another service's tables directly.
-- File uploads and downloads go straight from the browser to MinIO using a short-lived presigned URL. The actual bytes never pass through the files service or issue-tracker. See the [file upload flow](flows/file-upload-flow.md).
-- **integrations** is both the only producer and one of the consumers of the Redis stream. It publishes events (from issue-tracker's HTTP pushes and from Git webhooks), and its own two workers read that same stream back to dispatch chat messages and write in-app notifications.
-- **analytics** never talks to any other service directly. It only listens to the Redis stream. Its `ingest_worker` writes into MongoDB, and its `aggregation_worker`/`daily_scheduler_worker` turn that into the Postgres tables the reporting API reads from — see the [analytics pipeline flow](flows/analytics-pipeline-flow.md).
-- **email** is a pure dead end. It receives calls but makes none of its own to other DevBoard services, and nothing calls it expecting a reply that matters to the user in real time — sending is fire-and-forget from the caller's point of view.
+- **Two ways services talk:**
+  - **HTTP** with the shared `X-Internal-Service-Key` header — every call issue-tracker makes, plus auth → email.
+  - **Redis stream** `stream:events:core` — integrations publishes, its own two workers and analytics consume.
+- **issue-tracker never touches Redis.** It pushes domain events to integrations over `POST /api/events`, and integrations puts them on the stream.
+- **analytics is only reached through issue-tracker.** issue-tracker checks the user can view the project, then proxies the request (`/api/projects/{id}/reports/...`, `.../analytics/`). analytics itself never calls another service.
+- **email is a dead end.** Two callers: auth (validation, password reset) and issue-tracker (member added). It calls nothing back.
+- **File bytes skip the services.** Browser ↔ MinIO directly via presigned URLs. See the [file upload flow](flows/file-upload-flow.md).
+
+## When a dependency is down
+
+| Down | What breaks | What still works |
+|---|---|---|
+| **auth** | Register, login, refresh, password flows | Already-logged-in users — issue-tracker checks access tokens locally |
+| **integrations** | Notifications, Slack/Discord, Git webhooks, analytics stops getting new events. Project/team **deletion is refused** (502) | Ticket/sprint/comment work. Each event push retries 3× then is dropped, so requests get slower but succeed |
+| **Redis** | Event publishing: integrations answers 503, issue-tracker retries 3× then drops the event | Everything synchronous |
+| **analytics** | Reports and activity feeds (503 from the proxy) | Everything else. Events wait in the Redis stream until `ingest_worker` is back |
+| **files / MinIO** | Uploads, downloads, attachment cleanup on delete | Everything else |
+| **email service** | Register and password reset return an error. Member-added mails are skipped (logged only) | Everything else |
+| **SMTP only** | Nothing visible — email already answered 200, the mail is just lost | Everything |
 
 ## Why split it this way
 
-**issue-tracker** is deliberately the "big" service. It holds almost all of the product's domain model — teams, projects, tickets, sprints, labels, comments — because those entities are heavily related and query each other constantly (for example: "give me all tickets in this sprint with their labels and comments"). Splitting that further would mean constant cross-service joins.
+- **issue-tracker is deliberately big.** Teams, projects, tickets, sprints, labels and comments query each other constantly. Splitting them would mean cross-service joins everywhere.
+- **auth, files, email are generic.** Credentials, blobs and mail don't need to know what a ticket is.
+- **integrations and analytics are event-driven.** Both must absorb bursts (webhooks, heavy ticket activity) without slowing down the core request path.
 
-**auth**, **files**, and **email** were split out because they're generic, reusable concerns with a very different shape than the domain model. User credentials, blob storage, and outbound mail don't need to know anything about tickets or sprints.
-
-**integrations** and **analytics** were split out because they're both driven by an event stream rather than direct request/response, and both need to survive bursts of external traffic — webhooks, high-volume ticket activity — without slowing down the core service.
-
-For details on any single service, see its page under [services/](services/).
+Per-service details: [services/](services/).

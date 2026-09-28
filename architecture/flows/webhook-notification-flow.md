@@ -1,70 +1,83 @@
 # Flow: inbound Git webhook → mention → notification
 
-Something happens outside DevBoard — a commit, a pull request — and it needs to reach the right place inside it. This flow covers that inbound direction, and it's also where a common assumption breaks: **mentioning a ticket in a commit does not notify anyone.** It only shows up on the ticket's activity feed. The reason why is below.
+A commit or PR happens outside DevBoard and needs to show up inside it.
 
-See [diagrams/flows/webhook-notification-flow.mmd](../../diagrams/flows/webhook-notification-flow.mmd) for the diagram source.
+Common wrong assumption: **mentioning a ticket in a commit notifies someone.** It doesn't. It only shows up on the ticket's activity feed. Why is below.
+
+Diagram source: [webhook-notification-flow.mmd](../../diagrams/flows/webhook-notification-flow.mmd).
 
 ```mermaid
 sequenceDiagram
     participant Git as GitHub/GitLab
     participant Integ as integrations
-    participant Redis as Redis Stream
+    participant Redis as Redis
     participant IntegW as integrations_worker
     participant NotifW as notifications_worker
     participant Analytics as analytics
 
-    Git->>Integ: POST /api/webhooks/github (signed)
-    Integ->>Integ: verify signature, dedupe by delivery id
-    Integ->>Integ: scan commits/PR text for ticket keys (e.g. DEV-42)
-
-    alt at least one ticket key found
-        Integ->>Redis: publish github.push / github.pull_request event
+    Git->>Integ: POST /api/webhooks/github/?project_id=... (signed)
+    Integ->>Integ: active webhook for project? verify signature / token
+    Integ->>Redis: SET webhook_delivery:...:{delivery_id} NX EX 24h
+    alt key already existed
+        Integ-->>Git: 200 duplicate ignored
+    else new delivery
+        Integ->>Integ: scan commits / PR text for ticket keys (e.g. DEV-42)
+        alt no ticket key found
+            Integ-->>Git: 204, nothing published
+        else ticket key(s) found
+            Integ->>Redis: XADD github.push / github.pull_request
+            Integ-->>Git: 202
+        end
     end
 
     Redis->>IntegW: github.push
-    IntegW->>IntegW: not sprint.started/completed/ticket.assigned
-    IntegW->>Redis: ack, no Slack/Discord message sent
+    IntegW->>Redis: ack, marked ignored (not a channel event)
 
     Redis->>NotifW: github.push
-    NotifW->>NotifW: event has no recipient_ids
-    NotifW->>Redis: ack, no Notification row written
+    NotifW->>Redis: ack, no recipient_ids → no Notification
 
     Redis->>Analytics: github.push
-    Analytics->>Analytics: link commit to ticket_external_activity
+    Analytics->>Analytics: MongoDB event → ticket_external_activity row
 ```
 
-## Verifying the webhook
+## Setting it up
 
-Verification differs by provider:
+- A project admin creates a webhook through issue-tracker (`/api/projects/{id}/webhooks/inbound/`), which proxies to integrations.
+- Response contains the **secret** (shown in full only now) and the **webhook URL** with `?project_id=` to paste into GitHub/GitLab.
+- One active webhook per provider per project.
 
-- **GitHub** webhooks are verified with an HMAC-SHA256 signature computed over the raw request body.
-- **GitLab** webhooks are verified against a static secret token instead — GitLab doesn't sign the body the way GitHub does.
+## Verifying and deduping
 
-Both secrets are generated per project when the webhook is registered. They're stored in integrations' own database and only ever shown unmasked at creation or rotation time.
-
-Each webhook delivery is also deduplicated by its provider-assigned delivery id, so a retried delivery from GitHub/GitLab doesn't get processed twice.
+- No active webhook for that project + provider → 401.
+- **GitHub:** HMAC-SHA256 of the raw body vs `X-Hub-Signature-256`.
+- **GitLab:** static token in `X-Gitlab-Token`.
+- **Dedupe:** the provider's delivery id is stored in Redis for 24 h. A redelivery → 200, ignored.
+- `ping` / test events → 200 "pong".
 
 ## Finding the mention
 
-integrations scans three places for a ticket-key pattern like `DEV-42`:
+integrations looks for a ticket-key pattern like `DEV-42` in:
 
 - commit messages
-- pull request (GitHub) or merge request (GitLab) titles
-- pull/merge request descriptions
+- PR (GitHub) / MR (GitLab) titles
+- PR/MR descriptions
 
-If nothing matches, the webhook is still acknowledged, but **nothing is published** — a commit that doesn't mention a ticket produces no event at all.
+No match → 204, **no event at all**.
 
-## Why no one gets notified
+## Why nobody gets notified
 
-Once the event reaches the stream, both workers that could turn it into a notification look at it and pass:
+- **`integrations_worker`** only posts for `sprint.started`, `sprint.completed`, `ticket.assigned`. Git events are acked and dropped.
+- **`notifications_worker`** needs `recipient_ids`. Git events never have any:
+  - GitHub/GitLab don't know DevBoard user ids.
+  - integrations doesn't ask issue-tracker who's assigned to or watching the ticket.
 
-- **`integrations_worker`** only reacts to three event types: `sprint.started`, `sprint.completed`, and `ticket.assigned`. A `github.push` or `gitlab.merge_request` event isn't one of those, so it's acknowledged and dropped without posting to Slack or Discord.
-- **`notifications_worker`** creates a `Notification` row per recipient, but it needs the event to actually name a recipient (`recipient_ids`). A Git webhook event never has one — GitHub and GitLab have no concept of a DevBoard user id, and integrations doesn't call issue-tracker to look up who's watching or assigned to the mentioned ticket. So there's no one to address the notification to, and the worker just acknowledges the message and moves on.
+The event isn't lost — **analytics** matches the key against `ticket_snapshot` and stores a `ticket_external_activity` row. That's what shows on the ticket's activity feed (`/api/tickets/{id}/analytics/`). It's the only place a Git mention becomes visible.
 
-The event doesn't disappear, though — **analytics** still picks it up, matches the ticket key against its own `ticket_snapshot` table, and records the commit as a `ticket_external_activity` row. That's what makes the commit show up when you look at that ticket's activity feed. It's the only place a Git mention becomes visible.
+## Contrast: events that *do* notify
 
-## Contrast: events that *do* notify someone
+Events built inside issue-tracker usually know who to address — e.g. `ticket.assigned` carries the new assignee:
 
-Events that issue-tracker pushes for a genuinely user-facing action — most importantly `ticket.assigned` — are a different story. Those are built with a real DevBoard user already attached (the new assignee), so when they reach `notifications_worker` there's someone to notify, and an in-app `Notification` row gets written. `ticket.assigned` also reaches `integrations_worker`, which resolves the assignee's Slack or Discord identity and posts a message to the project's configured channels.
+- `notifications_worker` → one in-app `Notification` for the assignee.
+- `integrations_worker` → a message to the project's subscribed Slack/Discord channels naming the assignee.
 
-The rule of thumb: **whether a notification happens depends entirely on whether the event carries a recipient — not on the event type itself.** Events that originate inside DevBoard usually know who to address; events that originate from GitHub/GitLab usually don't.
+Rule of thumb: **a notification happens only if the event carries a recipient**, regardless of its type.

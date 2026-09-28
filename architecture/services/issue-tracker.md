@@ -1,62 +1,86 @@
-# issue-tracker
+# Issue-tracker
 
 ## What it is
 
-The core domain service, and the front door of the system. It owns teams, projects, tickets, sprints, labels, and comments, and it's the only service the browser talks to directly for most flows — it proxies auth, file uploads, and notification-related calls to the right backend service rather than exposing those services to the frontend.
+The core domain service **and** the front door. The browser only talks to issue-tracker; it proxies auth, files, integrations and analytics calls after doing its own permission checks.
 
-- **Stack:** Django + Django REST Framework, PostgreSQL. Everything is served as async views over ASGI. Port 8000, API docs at `/api/docs`.
-- **Data store:** its own Postgres database. Besides the domain entities, it keeps a local `User` table that mirrors auth's user records (same id, kept in sync at register/create/delete time) — attachment *metadata* only (the actual file lives in the files service), and no local models at all for the integrations-proxy parts.
-- **How it fits in:** calls auth (credentials), files (attachments), and integrations (webhooks, channels, notifications, and pushing domain events) over HTTP, using the shared internal service key. It's also where a user's JWT is checked — see [auth & security](../auth-and-security.md).
+- **Stack:** Django + DRF, async views over ASGI, PostgreSQL, httpx. Port 8000, API docs at `/api/docs`.
+- **Data store:** own Postgres — domain entities, `EntityAttachment` pointers, and a local `User` mirror of auth's users (same id).
+- **How it fits in:** calls every other service over HTTP with the internal service key. Validates user JWTs locally — see [auth & security](../auth-and-security.md).
 
 ## The domain model
 
-- **Teams** — `Team` + `TeamMembership` (role: owner/admin/member).
-- **Projects** — `Project` (scoped to a team, has a short key like `DEV`) + `ProjectMembership` (role: owner/project_admin/contributor/viewer, which can also be inherited from the team role).
-- **Tickets** — epics, stories, tasks, bugs, and subtasks. Hierarchy rules are enforced at the model level: an epic can't have a parent, a story/task/bug can only be parented to an epic, a subtask must have a parent and can only attach to a story/task/bug, and parenting across projects is blocked outright. Each ticket gets a sequential per-project number (e.g. `DEV-123`), assigned under a row lock so concurrent creates never collide.
-- **Sprints** — one active sprint per project at a time (enforced by a database constraint, not just application logic). Starting and completing a sprint are their own actions; everything else about a ticket is not.
-- **Labels** — per-project, case-insensitively unique names with a colour.
-- **Comments** — on tickets, author-only edit/delete.
-- **Attachments** — just a pointer (`file_id`) into the files service, plus who uploaded it and what it's attached to.
+- **Teams** — `Team` + `TeamMembership` (owner / admin / member).
+- **Projects** — belong to a team, have a short key (`DEV`). `ProjectMembership` (owner / project_admin / contributor / viewer), can be inherited from the team role. A user must be in the team before joining a project.
+- **Tickets** — epic, story, task, bug, subtask.
+  - Hierarchy enforced in the model: epic has no parent; story/task/bug → epic only; subtask must have a story/task/bug parent; no cross-project parents.
+  - Sequential per-project number (`DEV-123`), assigned under a row lock.
+- **Sprints** — one active sprint per project (DB constraint). Start and complete are dedicated actions.
+- **Labels** — per project, case-insensitive unique name + colour.
+- **Comments** — on tickets, author-only edit/delete, `@username` mentions.
+- **Attachments** — `file_id` + uploader + entity. The file lives in the files service.
 
-## Ticket assignment and status — there's no dedicated endpoint
+## Assignment and status — no dedicated endpoint
 
-This is worth calling out explicitly: there is no `/assign` route, and no dedicated status-transition route either.
+- `PUT /api/tickets/{id}/` — update any field, including `assignee_id` and `status`.
+- `PUT /api/projects/{id}/tickets/` — bulk update `sprint_id`, `status` or `assignee_id` for many tickets.
 
-Both assignment and status changes go through the same generic ticket update:
+If `assignee_id` changed, a `ticket.assigned` event fires as a side effect (not when you assign yourself).
 
-- `PUT /api/tickets/{ticket_id}/` — update any field on one ticket, including `assignee_id` and `status`.
-- `PUT /api/projects/{project_id}/tickets/` — bulk-update `sprint_id`, `status`, or `assignee_id` across a list of ticket ids.
-
-When either of those detects that `assignee_id` changed, it fires the same "ticket assigned" event that a dedicated endpoint would have. It's a side effect of a normal update, not a separate action.
-
-Sprints are the exception. Starting and completing a sprint *do* have their own endpoints (`POST /api/sprints/{id}/start/`, `.../complete/`), because those transitions carry extra side effects — releasing unfinished tickets to the backlog, and enforcing that only one sprint per project is active at a time.
+Sprints are the exception: `POST /api/sprints/{id}/start/` and `.../complete/` exist because they have side effects (single-active-sprint rule, rolling unfinished tickets back to the backlog).
 
 ## Main endpoint groups
 
+All list endpoints are paginated: `limit` (1–100, default 20) + `offset`, response `{items, total, limit, offset}`.
+
 | Area | Examples |
 |---|---|
-| Teams | `POST/GET /api/teams/`, `/api/teams/{id}/members/`, `/api/teams/{id}/transfer-ownership/` |
-| Projects | `GET/POST /api/teams/{id}/projects/`, `/api/projects/{id}/members/` |
-| Tickets | `POST/GET /api/projects/{id}/tickets/`, `PUT /api/tickets/{id}/`, `/api/projects/{id}/backlog/`, `/api/projects/{id}/board/` |
-| Sprints | `POST/GET /api/projects/{id}/sprints/`, `/api/sprints/{id}/start/`, `/complete/` |
-| Labels | `POST/GET /api/projects/{id}/labels/`, `/api/tickets/{id}/labels/` |
-| Comments | `POST/GET /api/tickets/{id}/comments/` |
-| Attachments | `POST /api/attachments/upload-url/`, `/confirm/`, `/download/` — proxies to files |
-| Auth proxy | `POST /api/auth/register/`, `login/`, `refresh/`, etc. — proxies to auth |
-| Integrations proxy | `/api/projects/{id}/channels/`, `/webhooks/inbound/`, `/api/users/{id}/notifications/` — proxies to integrations |
+| Users | `GET/POST /api/users/` (superadmin), `GET/PUT/DELETE /api/users/{id}/` |
+| Teams | `/api/teams/`, `/api/teams/{id}/members/` (add by **email**), `/transfer-ownership/` |
+| Projects | `/api/teams/{id}/projects/`, `/api/projects/{id}/members/` (add by **email**), `/transfer-ownership/` |
+| Tickets | `/api/projects/{id}/tickets/`, `/api/tickets/{id}/`, `/children/`, `/api/projects/{id}/backlog/`, `/board/` |
+| Sprints | `/api/projects/{id}/sprints/`, `/api/sprints/{id}/start/`, `/complete/` |
+| Labels | `/api/projects/{id}/labels/`, `/api/tickets/{id}/labels/` |
+| Comments | `/api/tickets/{id}/comments/`, `/api/comments/{id}/` |
+| Attachments → files | `/api/attachments/upload-url/`, `/{id}/confirm/`, `/{id}/download/`, `/download-urls/` |
+| Auth → auth | `/api/auth/register/`, `login/`, `refresh/`, `logout/`, `password/...`, `email/validate/` |
+| Integrations → integrations | `/api/projects/{id}/channels/`, `/webhooks/inbound/`, `/api/users/{id}/notifications/...` |
+| Analytics → analytics | `/api/projects/{id}/reports/velocity/`, `summary/`, `activity/`, `burndown/`, `/api/projects/{id}/analytics/`, `/api/tickets/{id}/analytics/` |
+
+The proxy groups have no local models. Before proxying they check permissions and that the project / sprint / ticket / user actually exists (404 otherwise).
+
+## Calls to other services
+
+| To | What | Failure handling |
+|---|---|---|
+| auth | Every `/api/auth/*` route, user create/delete | Error passed through to the browser |
+| files | Upload URL, confirm, download, delete, bulk delete | Deletes retried 3× |
+| integrations | Domain events, channel/webhook/notification proxy, cleanup | Events and cleanup retried 3× with backoff |
+| analytics | Reports and activity feeds (GET only) | 503 if unreachable |
+| email | `member-assign` after a team/project member is added | Retried 3×, then logged and ignored |
+
+Events are sent **inline**, inside the request. If integrations is down the request waits through the retries, then succeeds anyway — the event is lost.
+
+## Who gets notified
+
+issue-tracker decides `recipient_ids` when it builds the event:
+
+| Event | Recipients |
+|---|---|
+| `ticket.assigned` | The new assignee |
+| `comment.mentioned` | Mentioned users who are project members (on edit: only newly mentioned ones) |
+| `sprint.started`, `sprint.completed` | Every project member except the actor |
+| `team.member_added`, `project.member_added` | The added user |
+| Everything else | Nobody (analytics only) |
 
 ## Permissions
 
-Role checks happen in two dedicated permission classes, not scattered through the views.
-
-- `HasTeamPermission` — looks up the caller's role on the team, then checks it against a fixed permission map (who can view, edit, delete, manage members, transfer ownership, create a project).
-- `HasProjectPermission` — same idea at the project level. A project role can also be *inherited* from the team role (a team owner is automatically a project owner), so a membership row isn't always the deciding factor.
-
-Super admins bypass both checks entirely — that's the one place `global_role` (from the JWT, see [auth & security](../auth-and-security.md)) matters inside this service.
-
-Attachments don't use either permission class. They go through a separate, entity-based access check instead, since "can this user attach a file to this ticket" isn't quite the same question as "can this user edit this ticket."
+- `HasTeamPermission` — caller's team role vs a fixed permission map (view, edit, delete, manage members, transfer ownership, create project).
+- `HasProjectPermission` — same at project level, with inheritance from the team role.
+- Super admins bypass both (`global_role` from the JWT).
+- Attachments use a separate entity-based check, plus "only the uploader can confirm".
 
 ## Notable gaps
 
-- There's no Analytics client in this service at all — it doesn't call analytics directly, and it doesn't publish to Redis. Every event that reaches analytics gets there via integrations, not straight from issue-tracker.
-- Account/team/project deletion involves multi-step cross-service cleanup with rollback if a step fails. See the [cleanup flow](../flows/cleanup-flow.md) — if you're debugging a "half-deleted" team or project, that's the place to look.
+- No outbox for events: a failed push after retries is just logged.
+- Deletion is a multi-service chain with retries and reconciliation — see the [cleanup flow](../flows/cleanup-flow.md) if something looks half-deleted.

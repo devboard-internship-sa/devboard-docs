@@ -1,37 +1,38 @@
-# email
+# Email
 
 ## What it is
 
-A stateless mailer. It has no database and no logic of its own beyond "render a template and send it over SMTP." It exists so that no other service needs to know how to talk SMTP or manage email templates.
+A stateless mailer: render a template, send it over SMTP. It exists so no other service has to speak SMTP or own templates.
 
-- **Stack:** FastAPI, `aiosmtplib`, Jinja2. Port 8004.
-- **Data store:** none. Every request is handled and forgotten.
-- **How it fits in:** called synchronously over HTTP by other services (today, only auth) when a transactional email needs to go out. It doesn't listen to the Redis event stream and doesn't call anything else itself.
+- **Stack:** FastAPI, `aiosmtplib` (STARTTLS), Jinja2. Port 8004.
+- **Data store:** none.
+- **How it fits in:** called over HTTP by two services. Doesn't read the Redis stream, doesn't call anyone.
 
-## Responsibilities
+## Endpoints
 
-Exactly three kinds of email, one template each:
+| Endpoint | Template | Called by | When |
+|---|---|---|---|
+| `POST /api/email/validate` | `email_validation.html` | auth | Register, resend validation |
+| `POST /api/email/password/reset` | `password_reset.html` | auth | Password reset requested |
+| `POST /api/email/member-assign` | `member_added.html` | issue-tracker | User added to a team or project |
+| `GET /health` | — | — | Opens a socket to the SMTP host. 503 with a generic message if unreachable (details only in logs) |
 
-| Endpoint | Template | Sent when |
-|---|---|---|
-| `POST /api/email/password/reset` | `password_reset.html` | A user requests a password reset |
-| `POST /api/email/validate` | `email_validation.html` | A user registers, or asks to resend validation |
-| `POST /api/email/member-assign` | `member_added.html` | Someone is added to a project or team |
+- Links in mails point at `FRONTEND_URL` (`/email-validate?token=...`, `/reset-password?token=...`).
+- All `/api/email/*` routes require the internal service key. No JWT.
 
-There's also a plain `GET /health` that opens a raw socket to the SMTP host to confirm it's reachable.
+## How sending works
 
-## How sending actually works
+- The endpoint returns **200 immediately**; the actual send runs as a FastAPI background task in the same process.
+- No queue, no retries inside this service.
 
-The HTTP response returns immediately — the send itself runs as a FastAPI background task on the same request, not on a separate worker or queue. That means:
+What callers see:
 
-- If SMTP is down or the send fails, the caller already got a 200 and never finds out.
-- There's no retry logic anywhere in this service.
-
-## Auth
-
-Every `/api/email/*` route requires the shared internal service key (`X-Internal-Service-Key`) — there's no JWT check and no call back to auth. Whoever holds the shared secret can trigger any of these emails to any address.
+- **Service down / unreachable** → caller gets an error.
+  - auth turns it into a 400 for the user.
+  - issue-tracker retries 3× (1 s, 2 s), then logs and moves on — the member is still added.
+- **SMTP fails after the 200** → nobody knows except this service's logs.
 
 ## Notable gaps
 
-- No retries or delivery confirmation — a failed send is only visible in the service's own logs.
-- The email-validation template reuses a variable named `reset_url` for the validation link (copy-paste leftover, harmless but worth knowing if you're editing templates).
+- No delivery confirmation or retry for SMTP failures.
+- Anyone with the internal key can send these mails to any address.

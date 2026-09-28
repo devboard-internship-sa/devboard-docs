@@ -1,47 +1,71 @@
 # Auth & security
 
-There are two separate layers of trust in DevBoard: **who the user is**, and **which service is allowed to call which**. They use completely different mechanisms.
+Two separate layers of trust, with different mechanisms:
+
+1. **Who the user is** — JWTs issued by auth.
+2. **Which service may call which** — one shared internal key.
 
 ## Layer 1 — user identity (JWT)
 
-The **auth** service is the only place a password is ever checked. When a user logs in (via `issue-tracker`, which proxies the call), auth returns two JWTs, both signed with the same shared secret (HS256):
+**auth** is the only place a password is checked. Login goes browser → issue-tracker → auth, and auth returns two HS256 JWTs signed with `JWT_SECRET_KEY`:
 
-- **Access token** — short-lived (15 minutes by default). Carries the user id, email, and role (`standard` or `super_admin`). This is the token sent as `Authorization: Bearer <token>` on every normal API call.
-- **Refresh token** — longer-lived (7 days by default). Used only to get a new access token from `/api/auth/refresh`. Each refresh token is also tracked as a row in auth's database, so it can be individually revoked (logout) or bulk-revoked (logout of all sessions, password change, account deletion).
+| Token | Lifetime | Carries | Tracked in DB? |
+|---|---|---|---|
+| **Access** | 15 min (default) | `sub` (user id), `email`, `global_role`, `type=access` | No — can't be revoked early |
+| **Refresh** | 7 days (default) | `sub`, `jti`, `type=refresh` | Yes — one row per token, revocable |
 
-Access tokens are **not** tracked in a database — there's no way to revoke one before it expires. That's an accepted trade-off for keeping their lifetime short.
+**Refresh tokens rotate.** Every `POST /refresh`:
 
-The important part: **issue-tracker validates these tokens itself**, using the same shared `JWT_SECRET_KEY` that auth signs them with. It does not call the auth service to ask "is this token valid?" on every request — it just decodes and checks the signature locally. This keeps the hot path fast, at the cost of issue-tracker and auth needing to agree on the same secret out-of-band.
+- revokes the refresh token that was just used,
+- returns a **new access token and a new refresh token**.
 
-None of the other services (files, integrations, email, analytics) look at the user's JWT at all. They trust whatever user id issue-tracker tells them.
+The client must store the new refresh token. Reusing an old one gets a 401.
+
+Revocation paths (all work on refresh-token rows):
+
+- logout → revoke one
+- logout all / password change / password reset / account deletion → revoke all for the user
+
+### Who checks the JWT
+
+- **issue-tracker** checks it on every request, **locally**. It decodes with the same `JWT_SECRET_KEY`, requires `type=access`, then loads the local `User` mirror. No call to auth.
+- **auth** checks it too, but only on the few endpoints that act *as* a user: `/create`, `/delete/{id}`, `/password/change`. issue-tracker forwards the browser's `Authorization` header on those calls.
+- **files, integrations, email, analytics never see a JWT.** They trust the ids issue-tracker sends them.
 
 ## Layer 2 — service-to-service trust (shared internal key)
 
-Every backend-to-backend call carries a header:
+Every backend-to-backend call carries:
 
 ```
 X-Internal-Service-Key: <shared secret>
 ```
 
-Each service checks this header against its own `INTERNAL_SERVICE_SECRET` environment variable using a constant-time comparison, and rejects the call with 401 if it doesn't match. This is a single shared secret, not a per-service credential or a token exchange — any service (or anyone) holding that value can call any internal endpoint on any other service, including sensitive ones like "create user" or "delete user" on auth.
+- Each service compares it to its own `INTERNAL_SERVICE_SECRET` in constant time. auth hashes both sides with SHA-256 first, so the comparison doesn't leak length.
+- Mismatch → 401.
+- It's **one secret for all services** — not per service, not a token exchange. Whoever holds it can call any internal endpoint anywhere.
 
-This header gates essentially everything: issue-tracker → auth, issue-tracker → files, issue-tracker → integrations, auth → email, and all of integrations' and analytics' own management endpoints.
+It gates: issue-tracker → auth / files / integrations / analytics / email, auth → email, and all integrations and analytics management endpoints.
 
-There are two deliberate exceptions:
+Two deliberate exceptions:
 
-- **Inbound Git webhooks** (`POST /api/webhooks/github`, `/gitlab` on integrations) skip the internal key entirely, because GitHub/GitLab obviously don't have it. Instead they're verified with the provider's own signature scheme — see [the webhook flow](flows/webhook-notification-flow.md) for details.
-- **Direct-to-storage upload/download** (browser ↔ MinIO) doesn't go through any DevBoard service at all for the actual bytes — it's authorized by a short-lived presigned URL instead. See [the file upload flow](flows/file-upload-flow.md).
+- **Git webhooks** (`POST /api/webhooks/github/`, `/gitlab/` on integrations) — GitHub/GitLab don't have the key. They're verified per project instead: HMAC-SHA256 signature (GitHub) or a static token header (GitLab). See the [webhook flow](flows/webhook-notification-flow.md).
+- **File bytes** (browser ↔ MinIO) — authorized by a short-lived presigned URL. See the [file upload flow](flows/file-upload-flow.md).
 
-## What this means in practice
+## Where authorization happens
 
-Because files, integrations, email, and analytics never check a user's JWT, they have no independent way to know *whether the caller was actually allowed to act as that user*.
+All of it lives in **issue-tracker**, before it calls anything else.
 
-All of that authorization is enforced once, in issue-tracker, before it ever calls another service — team/project membership, and roles (owner/admin/member at the team level; owner/project_admin/contributor/viewer at the project level). The other services simply trust the ids issue-tracker passes them (`uploader_id`, `actor_id`, `user_id`, etc.).
+- **Team roles:** owner / admin / member → `HasTeamPermission`.
+- **Project roles:** owner / project_admin / contributor / viewer → `HasProjectPermission`. A project role can be inherited from the team role.
+- **Attachments:** a separate entity-based check (`assert_entity_access`). On confirm it also checks that **the confirming user is the uploader** — otherwise the file is deleted.
+- **Reports / activity feeds:** `CanViewProject`, then proxied to analytics.
+- **Notifications:** proxied per user id.
 
-That's a reasonable design for a system where issue-tracker is the only public entry point. But it does mean: if another service's internal-key-gated endpoint were ever exposed directly to the internet, there would be nothing stopping a caller from acting as any user, simply by supplying whatever id it wants.
+The downstream services just trust the ids they receive (`uploader_id`, `user_id`, `project_id`...). Fine while issue-tracker is the only public entry point. Not fine if any other service is ever exposed directly.
 
 ## Superadmin
 
-Auth has a `global_role` on the user (`standard` / `super_admin`), set at creation time and carried as a claim in the access token. issue-tracker reads that claim off the token at request time — it isn't stored again locally — and uses it to bypass ordinary team/project role checks. A super admin can act on any team or project.
-
-There's also a one-off CLI script in the auth repo (`create_superadmin`) for bootstrapping the very first super admin account directly in the database, bypassing the API and email validation entirely.
+- auth stores `global_role` (`standard` / `super_admin`) and puts it in the access token.
+- issue-tracker reads it off the token per request (not stored locally) and **bypasses team/project role checks** for super admins.
+- Only a super admin can list all users and create users directly (`POST /api/users/`, which calls auth `/create` — auth re-checks the role from the forwarded JWT).
+- Bootstrapping the first one: the `create_superadmin` CLI script in the auth repo writes straight to the database, skipping the API and email validation.

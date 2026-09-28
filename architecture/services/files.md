@@ -1,49 +1,67 @@
-# files
+# Files
 
 ## What it is
 
-Owns file/attachment storage for the whole platform. It doesn't store bytes itself — MinIO does — it brokers presigned URLs so the browser can upload and download directly, and it keeps the metadata (who uploaded what, what it's attached to, its status) in Postgres.
+Owns attachment storage for the platform. MinIO holds the bytes; this service hands out presigned URLs and keeps the metadata.
 
-- **Stack:** FastAPI, async SQLAlchemy, PostgreSQL, MinIO (S3-compatible object storage). Port 8001.
-- **Data store:** a single `files` table in its own Postgres database — object location, owner, linked entity (`entity_type` + `entity_id`, e.g. a ticket or a comment), status, checksum, detected content type.
-- **How it fits in:** called by issue-tracker (which is the one that knows which ticket/comment/project a file belongs to). issue-tracker keeps its own lightweight `EntityAttachment` record pointing at the file id; files itself has no idea what a "ticket" is.
+- **Stack:** FastAPI, async SQLAlchemy, PostgreSQL, MinIO, `python-magic` (libmagic). Port 8001.
+- **Data store:** one `files` table in its own Postgres — see the [data map](../data.md).
+- **How it fits in:**
+  - Called only by issue-tracker.
+  - Knows nothing about tickets or teams — only `entity_type` + `entity_id`.
+  - issue-tracker keeps its own `EntityAttachment` row pointing at the `file_id`.
 
 ## Responsibilities
 
-- Issue presigned upload URLs and confirm completed uploads (see the [file upload flow](../flows/file-upload-flow.md) — it's a 3-step process, not a single call).
-- List files by owning entity, fetch metadata, issue presigned download URLs (single or bulk).
-- Delete files (removes the MinIO object first, then the database row).
-- Bulk cleanup by entity — used when a ticket/project/team is deleted upstream.
+- Presigned upload URL + confirm (3-step flow, see [file upload flow](../flows/file-upload-flow.md)).
+- List files per entity, get metadata, presigned download URLs (single or bulk).
+- Delete one file, bulk delete by ids, bulk delete by entity.
 
 ## Main endpoints
 
-All under `/api/files`, gated by the internal service key:
+All require the internal service key.
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /upload-url` | Step 1 — get a presigned PUT URL |
-| `POST /{file_id}/confirm` | Step 3 — verify and finalize the upload |
-| `GET /` | List files for an entity |
-| `GET /{file_id}` | Get one file's metadata |
-| `GET /{file_id}/download` | Redirect to a presigned GET URL |
-| `POST /download-urls` | Bulk presigned GET URLs |
-| `DELETE /{file_id}` | Delete a file |
-| `POST /api/internal/files/bulk-delete` | Delete a specific list of files |
-| `POST /api/internal/files/entity-cleanup` | Delete every file attached to a set of entities |
+| `POST /api/files/upload-url` | Step 1 — create `pending` row, return presigned PUT URL |
+| `POST /api/files/{id}/confirm` | Step 3 — verify object, finalize |
+| `GET /api/files?entity_type=&entity_id=` | List (default status `completed`, paginated `limit`/`offset`) |
+| `GET /api/files/{id}` | Metadata, **any status** — issue-tracker uses it to check uploader before confirming |
+| `GET /api/files/{id}/download?inline=` | 307 redirect to a presigned GET URL |
+| `POST /api/files/download-urls` | Bulk presigned GET URLs (skips non-completed files) |
+| `DELETE /api/files/{id}` | Delete MinIO object, then the row |
+| `POST /api/internal/files/bulk-delete` | Delete a list of file ids |
+| `POST /api/internal/files/entity-cleanup` | Delete every file of a set of entities |
 
-Step 2 — the actual upload — is a plain HTTP `PUT` from the browser straight to MinIO. It isn't an endpoint on this service at all.
+Step 2 (the upload) is a plain `PUT` from the browser to MinIO — not an endpoint here.
 
-## How it validates an upload
+## Limits and rules
 
-The confirm step (step 3 of the [upload flow](../flows/file-upload-flow.md)) is where the service actually inspects the file, rather than just trusting the client:
+- **Max size:** 5 MB (`MAX_FILE_SIZE_BYTES`). Checked on the declared size (step 1) and the real size (step 3).
+- **URL lifetime:** 15 min (`PRESIGNED_EXPIRY_SECONDS`).
+- **Entity types:** `user` (avatar), `team`, `project`, `ticket`, `comment`.
+- **Allowed types:** images (jpeg/png/gif/webp), pdf, txt, csv, json, Office (docx/xlsx/pptx + legacy doc/xls/ppt), zip.
+- **Inline viewing** only for safe types (images, pdf, plain text). Everything else is forced to download.
+- **Two MinIO clients:** an internal one for reading/deleting, and a signer on `MINIO_PUBLIC_ENDPOINT` so presigned URLs work from the browser when services run in Docker.
 
-- Confirms the object really exists in MinIO.
-- Streams it to compute a SHA-256 checksum.
-- Detects the real content type from the bytes, instead of trusting what the client declared when requesting the URL.
-- Rejects it — deletes the MinIO object, marks the row `failed` — if it's oversized or the detected type doesn't match what was declared.
+## How confirm validates an upload
+
+Doesn't trust the client:
+
+- Object must exist in MinIO → else row `failed`, 409.
+- Real size ≤ limit → else object deleted, row `failed`, 413.
+- Streams the object once: SHA-256 checksum + real content type from the first bytes.
+- Detected type must match the declared type → else object deleted, row `failed`, 422.
+  - Office exception: libmagic sees `.docx/.xlsx/.pptx` as ZIP and legacy `.doc/.xls/.ppt` as a generic OLE2 container. When the container matches the declared Office type, the declared type is accepted.
+- Already `completed` → 409.
+
+## Delete behaviour
+
+- MinIO object first, then the DB row. If MinIO delete fails, the row is kept (502) — no orphaned objects.
+- Bulk endpoints return **207 Multi-Status** with `failed_keys` when some objects couldn't be deleted.
 
 ## Notable gaps
 
-- No cleanup job for uploads that never get confirmed — a `pending` row whose presigned URL expired just sits there.
-- Duplicate content (same checksum) is detected and logged, but not deduplicated — every upload gets its own object and row even if identical bytes already exist.
-- This service trusts the `entity_id`/`entity_type`/`uploader_id` it's given; it never checks with issue-tracker that the entity actually exists or that the uploader is allowed to attach to it. That check happens upstream, in issue-tracker.
+- No sweeper for uploads that never get confirmed — they stay `pending`.
+- Duplicate content (same checksum) is logged, not deduplicated.
+- Trusts `entity_id` / `uploader_id` blindly. issue-tracker does the real checks (entity access on request and confirm, uploader match on confirm).

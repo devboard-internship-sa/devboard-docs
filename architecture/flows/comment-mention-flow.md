@@ -1,6 +1,11 @@
 # Flow: comment + mention → notification
 
-Adding a comment on a ticket can produce up to two events: `comment.created` (always) and `comment.mentioned` (only if the comment names another user). They're handled differently once they reach integrations.
+A comment produces up to two events:
+
+- `comment.created` — always.
+- `comment.mentioned` — only if it `@mentions` another project member.
+
+They take the same path but end up very differently.
 
 Diagram source: [comment-mention-flow.mmd](../../diagrams/flows/comment-mention-flow.mmd).
 
@@ -16,7 +21,7 @@ sequenceDiagram
 
     Browser->>IT: POST /api/tickets/{id}/comments/  (content: "@bob take a look")
     IT->>IT: create Comment row
-    IT->>IT: detect mentioned user(s) in content*
+    IT->>IT: extract @usernames → keep project members, drop the author
     IT->>Integ: POST /api/events  (comment.created)
 
     opt a mention was found
@@ -26,7 +31,7 @@ sequenceDiagram
     Integ->>Redis: publish event(s)
 
     Redis->>IntegW: comment.created / comment.mentioned
-    IntegW->>Redis: ack, no Slack/Discord message (not one of its 3 event types)
+    IntegW->>Redis: ack, no Slack/Discord message (not a channel event)
 
     Redis->>NotifW: comment.created
     NotifW->>Redis: ack, no recipient_ids - nothing to notify
@@ -42,8 +47,19 @@ sequenceDiagram
     Analytics->>Analytics: lands in MongoDB, not aggregated into any report yet
 ```
 
-- Posting a comment always produces a `comment.created` event. issue-tracker's comment dispatcher pushes it to integrations over `POST /api/events`, the same path every other domain event takes.
-- `comment.mentioned` is a distinct, real event type — it appears in the shared event-type list used by integrations and analytics, and integrations' own API documentation includes a worked example of its JSON body.
-- Neither `comment.created` nor `comment.mentioned` is one of the three event types `integrations_worker` reacts to (`sprint.started`, `sprint.completed`, `ticket.assigned`). **A comment or a mention never produces a Slack/Discord message.**
-- `notifications_worker` treats both event types the same way it treats any event: if `recipient_ids` is present, it writes one `Notification` row per recipient; if not, it acknowledges the message and moves on.
-- On the analytics side, `comment.created` is aggregated — it increments that user's `comments_added` counter for the day in `user_activity_summary`. `comment.mentioned` is not aggregated into any Postgres table yet; it lands in MongoDB and stays there.
+## Detecting mentions
+
+- Pattern: `@username` (letters, digits, `_ . -`, up to 32 chars).
+- Only usernames that are **members of the ticket's project** count. Unknown names are ignored.
+- The author mentioning themselves is ignored.
+- **Editing a comment** only notifies users who weren't mentioned before the edit — no duplicate pings.
+
+## Where each event ends up
+
+| | Slack/Discord | In-app notification | Analytics |
+|---|---|---|---|
+| `comment.created` | No | No (no recipients) | `comments_added` +1 for the author that day |
+| `comment.mentioned` | No | **Yes**, one per mentioned user | Stored in MongoDB, shows in the project feed only; no report |
+
+- Comments and mentions never reach Slack/Discord — only `sprint.started`, `sprint.completed` and `ticket.assigned` do.
+- The mentioned user reads the notification through issue-tracker: `GET /api/users/{id}/notifications/` (paginated, filter `is_read`), plus unread count and mark-read endpoints.

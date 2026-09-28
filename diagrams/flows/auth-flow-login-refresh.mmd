@@ -5,14 +5,16 @@ sequenceDiagram
 
     Browser->>IT: POST /api/auth/login/
     IT->>Auth: POST /api/auth/login
-    Auth->>Auth: verify password, issue tokens
-    Auth-->>IT: access token, refresh token
-    IT-->>Browser: access token, refresh token
+    Auth->>Auth: verify password, active + validated?
+    Auth->>Auth: store refresh token row
+    Auth-->>IT: access token, refresh token, user
+    IT-->>Browser: access token, refresh token, user
 
     Note over Browser,Auth: later, once the access token expires
 
-    Browser->>IT: POST /api/auth/refresh/ (refresh token)
+    Browser->>IT: POST /api/auth/refresh/ (refresh token R1)
     IT->>Auth: POST /api/auth/refresh
-    Auth->>Auth: check JWT signature + DB row not revoked/expired
-    Auth-->>IT: new access token
-    IT-->>Browser: new access token
+    Auth->>Auth: check signature + R1 row active
+    Auth->>Auth: revoke R1, store new R2
+    Auth-->>IT: new access token + R2
+    IT-->>Browser: new access token + R2

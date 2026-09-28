@@ -1,0 +1,19 @@
+sequenceDiagram
+    participant Browser
+    participant IT as issue-tracker
+    participant Integ as integrations
+    participant NotifW as notifications_worker
+    participant Email as email
+    participant SMTP
+
+    Browser->>IT: POST /api/teams/{id}/members/ (email, role)
+    IT->>IT: can manage members? user exists? not already a member? role ≠ owner
+    IT->>IT: create TeamMembership
+    IT->>Integ: POST /api/events (team.member_added, recipient_ids: [new member])
+    Integ-->>IT: 202
+    IT->>Email: POST /api/email/member-assign (up to 3 tries)
+    Email-->>IT: 200
+    IT-->>Browser: 201
+    Email->>SMTP: send member_added.html (background)
+    Integ->>NotifW: via Redis stream
+    NotifW->>NotifW: Notification row for the new member

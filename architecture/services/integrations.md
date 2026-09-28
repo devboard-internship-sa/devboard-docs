@@ -1,63 +1,92 @@
-# integrations
+# Integrations
 
 ## What it is
 
-The bridge between DevBoard and the outside world.
+The bridge between DevBoard and the outside world, and the owner of the event stream.
 
-It's the only service that receives inbound GitHub/GitLab webhooks. It's also the only service that writes to the shared Redis event stream. Everything else that reacts to "something happened in DevBoard" — Slack/Discord messages, in-app notifications, analytics — flows through it first.
+- **Only** service that receives GitHub/GitLab webhooks.
+- **Only** service that writes to Redis `stream:events:core`.
+- Everything reacting to "something happened" — Slack/Discord, in-app notifications, analytics — goes through it first.
 
-- **Stack:** Flask, served as ASGI via uvicorn, SQLAlchemy, PostgreSQL, Redis Streams. Port 8002.
-- **Data store:** its own Postgres database — inbound webhook configs and secrets, Slack/Discord channel configs, an audit log of processed events, and in-app notification rows per user.
-- **How it fits in:** issue-tracker pushes domain events here over HTTP whenever something notification-worthy happens (a ticket gets assigned, a sprint starts, and so on). GitHub/GitLab push events here directly as webhooks. Either way, the event ends up on the Redis stream `stream:events:core`, which this service's own background workers and the analytics service both read from.
+- **Stack:** Flask (served via uvicorn/ASGI), SQLAlchemy, PostgreSQL, Redis Streams, httpx. Port 8002.
+- **Data store:** own Postgres — inbound webhook secrets, channel configs, event audit log, notifications.
+- **How it fits in:**
+  - issue-tracker pushes domain events over `POST /api/events`, and proxies config/notification calls.
+  - GitHub/GitLab push webhooks directly.
+  - Everything ends up on the stream, read by this service's two workers and by analytics.
 
-This service actually runs as **three separate processes**, not one: the Flask API, and two independent workers (`integrations_worker`, `notifications_worker`) that each maintain their own Redis consumer group on the same stream.
+Runs as **three processes**: the Flask API, `integrations_worker`, `notifications_worker`.
 
 ## Responsibilities
 
-- Verify and ingest inbound GitHub/GitLab webhooks.
-- Extract ticket-key mentions (like `DEV-42`) from commit messages and PR/MR titles and descriptions, and publish them as events.
-- Accept domain events pushed by issue-tracker (`POST /api/events`) and publish them to the stream.
-- Manage per-project inbound webhook secrets and Slack/Discord channel configuration.
-- Dispatch outbound Slack/Discord messages for a small set of event types.
+- Verify, dedupe and ingest Git webhooks; extract ticket keys (`DEV-42`) from commits and PR/MR text.
+- Accept domain events from issue-tracker and publish them to the stream.
+- Manage per-project Git webhook secrets and Slack/Discord channels.
+- Post Slack/Discord messages for three event types.
 - Maintain each user's in-app notification inbox.
-- Keep an audit log of what happened to every event: `queued`, `processed`, `dispatched`, `failed`, or `ignored`.
+- Audit-log the three channel event types: `queued` → `dispatched` / `processed` / `failed` / `ignored`.
 
 ## Main endpoints
 
-All internal-key gated, except the two webhook receivers, which are public and verified by provider signature instead:
+All require the internal service key, except the webhook receivers (verified by provider signature). All list endpoints are paginated (`limit` 1–100, default 20, `offset`) and return `{items, total, limit, offset}`.
 
 | Endpoint | Purpose |
 |---|---|
-| `POST /api/webhooks/github`, `/api/webhooks/gitlab` | Inbound webhook receivers (public, signature-verified) |
-| `POST /api/events` | Accept a domain event pushed from issue-tracker |
-| `.../webhooks/inbound` (CRUD) | Manage a project's inbound webhook secret |
-| `.../channels` (CRUD) | Manage a project's Slack/Discord destinations |
-| `/api/users/{id}/notifications...` | Read, mark-read, delete in-app notifications |
-| `GET /api/logs` | Browse the event audit log |
-| `POST /api/internal/projects/cleanup` | Bulk cleanup when a team/project is deleted |
+| `POST /api/webhooks/github/?project_id=`, `/gitlab/?project_id=` | Git webhook receivers (public) |
+| `POST /api/events` | Accept a domain event from issue-tracker → 202 |
+| `/api/projects/{id}/webhooks/inbound` (CRUD) | Git webhook secret per provider; one active per provider per project |
+| `/api/projects/{id}/channels` (CRUD) | Slack/Discord destinations + subscribed events |
+| `/api/users/{id}/notifications...` | List, unread count, mark read / read-all, delete one / all |
+| `GET /api/logs` | Browse the audit log (filter by project, event type) |
+| `POST /api/internal/projects/{id}/cleanup` | Delete a project's channels + webhooks |
+| `POST /api/internal/projects/cleanup` | Same, for a list of projects (team delete) |
 
-## Two background workers, one stream
+## Event types
 
-Both workers read from `stream:events:core` using their own Redis consumer group, but they do different jobs and don't coordinate with each other.
+Shared list, mirrored in issue-tracker and analytics:
 
-**`integrations_worker`** only cares about three event types: `sprint.started`, `sprint.completed`, and `ticket.assigned`. For each one, it looks up the project's active Slack/Discord channels, formats a message, and posts it to the channel's webhook URL. Whether that succeeds or fails gets recorded in the audit log. Anything outside those three event types — including every Git webhook event — is acknowledged and dropped without a chat message.
+- **Sprint:** `sprint.created`, `sprint.started`, `sprint.completed`, `sprint.deleted`
+- **Ticket:** `ticket.created`, `ticket.updated`, `ticket.bulk_updated`, `ticket.assigned`, `ticket.deleted`
+- **Comment:** `comment.created`, `comment.mentioned`
+- **Label:** `label.added`, `label.removed`
+- **Membership:** `team.member_added`, `project.member_added`
+- **Git:** `github.push`, `github.pull_request`, `gitlab.push`, `gitlab.merge_request`
 
-**`notifications_worker`** looks at every event type, not just those three. For each one, it works out who the intended recipients are (from the event's `recipient_ids`) and writes one `Notification` row per recipient — this is what powers the in-app notification inbox. If an event doesn't carry any recipients, it's acknowledged and skipped; there's nothing to notify anyone about. This matters for Git webhook events specifically — see the [webhook flow](../flows/webhook-notification-flow.md) for why a ticket mention in a commit never produces a notification.
+Each stream entry carries `id`, `event_type`, `team_id`, `project_id`, `actor_id`, `recipient_ids`, `source`, `payload`, `occurred_at`.
 
-Both workers rely on Redis's stale-message reclaim mechanism to recover automatically if a worker instance crashes mid-message. There's no separate retry cap or dead-letter queue, so a message that keeps failing will be retried indefinitely by whichever worker instance picks it up next.
+## Two workers, one stream
 
-## Verifying inbound webhooks
+Each worker has its own consumer group. They don't coordinate.
 
-GitHub and GitLab are verified differently:
+**`integrations_worker`** → Slack/Discord
 
-- GitHub signs the raw request body with HMAC-SHA256; the signature is checked against a per-project secret.
-- GitLab instead sends a static secret token in a header, compared directly against the stored value.
+- Handles only `sprint.started`, `sprint.completed`, `ticket.assigned`. Everything else: ack, mark `ignored`.
+- Finds the project's **active** channels subscribed to that event (a channel with an empty `events` list gets all three).
+- Formats and posts to each channel's webhook URL.
+- **Retries** each post up to 3 times with exponential backoff + jitter, on timeouts, network errors, 5xx and 429. Other 4xx fail immediately.
+- All channels OK → `dispatched`, ack. No channels → `processed`, ack.
+- Any channel failed → `failed`, **not acked** → picked up again later by stale-message reclaim. Already `dispatched`/`processed` events are skipped on redelivery.
 
-Both secrets are generated when the webhook is registered for a project, and only shown unmasked at creation or rotation time.
+**`notifications_worker`** → in-app inbox
+
+- Handles every event type.
+- Writes one `Notification` per id in `recipient_ids`, **minus the actor** (you never notify yourself).
+- No recipients → ack and skip. This is why Git events never notify anyone — see the [webhook flow](../flows/webhook-notification-flow.md).
+
+Both workers reclaim messages idle for > 60 s (`XAUTOCLAIM`). No retry cap, no dead-letter queue.
+
+## Verifying Git webhooks
+
+- URL includes `?project_id=` — the project must have an **active** webhook for that provider (else 401).
+- **GitHub:** HMAC-SHA256 of the raw body vs `X-Hub-Signature-256`.
+- **GitLab:** static token in `X-Gitlab-Token`, compared to the stored secret.
+- **Dedupe:** delivery id (`X-GitHub-Delivery` / `X-Gitlab-Event-UUID`) stored as a Redis key for 24 h. Repeats → 200 "Duplicate delivery ignored".
+- `ping` / test events → 200 "pong".
+- Secrets are generated on create/rotate, shown in full only then, masked (`whsec_****abcd`) afterwards.
 
 ## Notable gaps
 
-- The README mentions email as a notification channel. There's no email-dispatch code here at all — only Slack and Discord.
-- Outbound Slack/Discord delivery doesn't actually retry on failure, despite the code being structured to look like it does. The first failed attempt gives up and marks the event `failed`.
-- Only three event types produce a chat message. Everything else reaches `notifications_worker` and analytics, just not Slack/Discord.
-- This service never calls issue-tracker to confirm that a ticket key mentioned in a commit actually exists — it publishes whatever the regex matched and lets consumers decide what to do with it.
+- Only three event types reach Slack/Discord.
+- Only those three get audit-log rows — you can't trace other events here.
+- A mentioned ticket key is never checked against issue-tracker; whatever the regex matches is published.
+- A channel delivery that keeps failing is retried forever (no cap, no DLQ). A partial failure re-posts to channels that already succeeded.

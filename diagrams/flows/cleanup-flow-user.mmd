@@ -1,0 +1,13 @@
+sequenceDiagram
+    participant Browser
+    participant IT as issue-tracker
+    participant Auth as auth
+    participant Integ as integrations
+
+    Browser->>IT: DELETE /api/users/{id}/
+    IT->>IT: self or superadmin? owns no team/project?
+    IT->>Auth: DELETE /api/auth/delete/{id} (forwards JWT)
+    Auth->>Auth: revoke all sessions, soft-delete
+    IT->>Integ: DELETE /api/users/{id}/notifications
+    IT->>IT: remove memberships, soft-delete local User
+    IT-->>Browser: 200
