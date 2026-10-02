@@ -31,3 +31,6 @@ Honest list of what's unfinished or worth knowing before relying on it. Service 
 - **Not aggregated by analytics** (MongoDB only): label added/removed, team/project member added, `comment.mentioned`, `ticket.assigned`.
 - **Only three events reach Slack/Discord** (`sprint.started`, `sprint.completed`, `ticket.assigned`), and only those three get audit-log rows.
 - **No dedicated assign or status endpoint** — both are generic ticket updates. Intentional.
+- **Chat sessions are in-memory only.** A restart or redeploy wipes every conversation. There is no message history, no persistence, and no way to resume a session after the process is restarted.
+- **One Gemini session per `(project_id, user_id)` for the lifetime of the process.** There is no TTL or eviction — a long-running process accumulates sessions in memory indefinitely.
+- **Chat write tools (create/update ticket, create label) have no server-side confirmation step.** The confirmation is enforced only through the system prompt — Gemini is instructed to ask the user before acting, but there is no hard gate in the API.

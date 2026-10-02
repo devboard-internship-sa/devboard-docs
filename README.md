@@ -7,7 +7,7 @@ DevBoard is a small "Jira-lite":
 - tickets have comments, mentions and attachments,
 - on top: in-app notifications, Slack/Discord messages, Git webhooks and reports.
 
-It's built as **six independent backend services**. This repo documents them as they exist in code today — what each does, how they talk, where data lives, and how the main journeys flow end to end.
+It's built as **seven independent backend services**. This repo documents them as they exist in code today — what each does, how they talk, where data lives, and how the main journeys flow end to end.
 
 ## Start here
 
@@ -25,6 +25,7 @@ It's built as **six independent backend services**. This repo documents them as 
 | [integrations](architecture/services/integrations.md) | Git webhooks, Slack/Discord, in-app notifications, the event stream | Flask, PostgreSQL, Redis Streams |
 | [email](architecture/services/email.md) | Validation, password-reset and member-added mails | FastAPI, SMTP (no database) |
 | [analytics](architecture/services/analytics.md) | Reports (velocity, burndown, activity, summary) and activity feeds | FastAPI, MongoDB, PostgreSQL, Redis Streams |
+| [chat](architecture/services/chat.md) | AI assistant — answers questions about a project, can create and update tickets | FastAPI, Gemini (Google GenAI), MCP |
 
 ## End-to-end flows
 
@@ -35,6 +36,7 @@ It's built as **six independent backend services**. This repo documents them as 
 - [Comment + mention → notification](architecture/flows/comment-mention-flow.md)
 - [Inbound Git webhook → mention → notification](architecture/flows/webhook-notification-flow.md)
 - [Event → stored → report out (analytics pipeline)](architecture/flows/analytics-pipeline-flow.md)
+- [Chat message → Gemini → tool calls → reply](architecture/flows/chat-flow.md)
 - [Soft-delete and cross-service cleanup](architecture/flows/cleanup-flow.md)
 
 ## Diagrams

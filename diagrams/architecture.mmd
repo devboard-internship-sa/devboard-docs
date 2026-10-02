@@ -6,7 +6,8 @@ flowchart TB
 
     GH["GitHub / GitLab"]
     SMTP["SMTP (Gmail)"]
-    CHAT["Slack / Discord"]
+    SLACK["Slack / Discord"]
+    GEMINI["Gemini API (Google)"]
 
     %% =========================
     %% CORE PLATFORM
@@ -42,6 +43,13 @@ flowchart TB
     end
 
     %% =========================
+    %% CHAT
+    %% =========================
+    subgraph chat["Chat"]
+        CHAT_SVC["Chat Assistant<br/>FastAPI :8006"]
+    end
+
+    %% =========================
     %% CLIENT REQUESTS
     %% =========================
     FE -->|"HTTPS + JWT"| IT
@@ -55,6 +63,7 @@ flowchart TB
     IT -->|"HTTP · service key<br/>events, config, notifications"| INTEG
     IT -->|"HTTP · service key<br/>reports proxy"| ANALYTICS
     IT -->|"HTTP · service key<br/>member-added mail"| EMAIL
+    IT -->|"HTTP · service key<br/>+ user JWT + user id"| CHAT_SVC
     AUTH -->|"HTTP · service key<br/>validation / reset mail"| EMAIL
 
     %% =========================
@@ -79,5 +88,6 @@ flowchart TB
     %% EXTERNAL
     %% =========================
     GH -->|"HTTPS webhook<br/>signed"| INTEG
-    INTEG -->|"HTTPS webhook"| CHAT
+    INTEG -->|"HTTPS webhook"| SLACK
     EMAIL -->|"SMTP"| SMTP
+    CHAT_SVC -->|"HTTPS · Gemini API"| GEMINI

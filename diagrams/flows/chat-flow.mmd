@@ -1,0 +1,32 @@
+sequenceDiagram
+    participant FE as Browser
+    participant IT as issue-tracker
+    participant CHAT as chat service
+    participant GEMINI as Gemini API
+    participant MCP as MCP tools
+    participant IT2 as issue-tracker (tool calls)
+
+    FE->>IT: POST /api/projects/{id}/chat/ (JWT)
+    IT->>IT: CanViewProject check
+    IT->>CHAT: POST /api/chat/projects/{id}/<br/>service key + Bearer JWT + X-User-Id
+
+    alt first message for this (project, user) pair
+        CHAT->>CHAT: create Gemini session<br/>with system prompt + tool catalogue
+        CHAT->>CHAT: prepend project_id + user_id to message
+    end
+
+    CHAT->>GEMINI: send_message(text)
+    GEMINI-->>CHAT: response with function_calls[]
+
+    loop tool call round-trip (parallel per turn)
+        CHAT->>MCP: call tool(name, args)
+        MCP->>IT2: GET or POST /api/... (user JWT)
+        IT2-->>MCP: data
+        MCP-->>CHAT: tool result
+    end
+
+    CHAT->>GEMINI: send_message(tool results)
+    GEMINI-->>CHAT: final text response (no more function_calls)
+
+    CHAT-->>IT: {"reply": "..."}
+    IT-->>FE: {"reply": "..."}

@@ -70,3 +70,7 @@ See the [file upload flow](flows/file-upload-flow.md).
 ## SMTP — outbound mail only
 
 The email service has no storage. Request in → Jinja2 template → SMTP out. Nothing persisted.
+
+## Chat — no persistent storage
+
+The chat service has no database. Conversation sessions are held in a process-level dictionary, keyed by `(project_id, user_id)`. They are lost on every restart or redeploy. Everything the assistant knows about the project is fetched live from issue-tracker on demand through MCP tools.

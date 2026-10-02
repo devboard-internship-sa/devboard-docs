@@ -11,12 +11,13 @@ DevBoard is six independent backend services.
 
 | Service | Job | Processes |
 |---|---|---|
-| **issue-tracker** (Django) | Core domain (teams, projects, tickets, sprints, labels, comments) + proxy for auth, files, integrations, analytics | API |
+| **issue-tracker** (Django) | Core domain (teams, projects, tickets, sprints, labels, comments) + proxy for auth, files, integrations, analytics, chat | API |
 | **auth** (FastAPI) | User accounts, passwords, JWTs | API |
 | **files** (FastAPI) | Attachment metadata + presigned MinIO URLs | API |
 | **integrations** (Flask) | Git webhooks in, Slack/Discord out, in-app notifications, **only writer to the Redis stream** | API + `integrations_worker` + `notifications_worker` |
 | **email** (FastAPI) | Renders and sends transactional email. No database | API |
 | **analytics** (FastAPI) | Reads the event stream, builds reports and activity feeds | API + `ingest_worker` + `aggregation_worker` + `daily_scheduler_worker` |
+| **chat** (FastAPI) | AI assistant (Gemini + MCP). Answers questions about a project and can create or update tickets | API |
 
 ## Diagram
 
@@ -31,7 +32,8 @@ flowchart TB
 
     GH["GitHub / GitLab"]
     SMTP["SMTP (Gmail)"]
-    CHAT["Slack / Discord"]
+    SLACK["Slack / Discord"]
+    GEMINI["Gemini API (Google)"]
 
     %% =========================
     %% CORE PLATFORM
@@ -67,6 +69,13 @@ flowchart TB
     end
 
     %% =========================
+    %% CHAT
+    %% =========================
+    subgraph chat["Chat"]
+        CHAT_SVC["Chat Assistant<br/>FastAPI :8006"]
+    end
+
+    %% =========================
     %% CLIENT REQUESTS
     %% =========================
     FE -->|"HTTPS + JWT"| IT
@@ -80,6 +89,7 @@ flowchart TB
     IT -->|"HTTP · service key<br/>events, config, notifications"| INTEG
     IT -->|"HTTP · service key<br/>reports proxy"| ANALYTICS
     IT -->|"HTTP · service key<br/>member-added mail"| EMAIL
+    IT -->|"HTTP · service key<br/>+ user JWT + user id"| CHAT_SVC
     AUTH -->|"HTTP · service key<br/>validation / reset mail"| EMAIL
 
     %% =========================
@@ -104,8 +114,9 @@ flowchart TB
     %% EXTERNAL
     %% =========================
     GH -->|"HTTPS webhook<br/>signed"| INTEG
-    INTEG -->|"HTTPS webhook"| CHAT
+    INTEG -->|"HTTPS webhook"| SLACK
     EMAIL -->|"SMTP"| SMTP
+    CHAT_SVC -->|"HTTPS · Gemini API"| GEMINI
 ```
 
 ## How to read it
@@ -115,6 +126,7 @@ flowchart TB
   - **Redis stream** `stream:events:core` — integrations publishes, its own two workers and analytics consume.
 - **issue-tracker never touches Redis.** It pushes domain events to integrations over `POST /api/events`, and integrations puts them on the stream.
 - **analytics is only reached through issue-tracker.** issue-tracker checks the user can view the project, then proxies the request (`/api/projects/{id}/reports/...`, `.../analytics/`). analytics itself never calls another service.
+- **chat is only reached through issue-tracker.** issue-tracker checks project access, then proxies to `POST /api/chat/projects/{id}/`, forwarding the user JWT and user ID. chat calls back into issue-tracker to fetch data through MCP tools, using that same JWT.
 - **email is a dead end.** Two callers: auth (validation, password reset) and issue-tracker (member added). It calls nothing back.
 - **File bytes skip the services.** Browser ↔ MinIO directly via presigned URLs. See the [file upload flow](flows/file-upload-flow.md).
 
@@ -129,6 +141,8 @@ flowchart TB
 | **files / MinIO** | Uploads, downloads, attachment cleanup on delete | Everything else |
 | **email service** | Register and password reset return an error. Member-added mails are skipped (logged only) | Everything else |
 | **SMTP only** | Nothing visible — email already answered 200, the mail is just lost | Everything |
+| **chat** | `/api/projects/{id}/chat/` returns 503. All other features unaffected | Everything else |
+| **Gemini API** | Chat returns 503. Sessions are recreated automatically on recovery | Everything else |
 
 ## Why split it this way
 
